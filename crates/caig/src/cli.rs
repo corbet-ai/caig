@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT};
 use crate::error::GatewayError;
 use crate::provider::{OfflineProvider, Provider};
 use crate::types::Request;
@@ -58,7 +59,15 @@ enum Cmd {
 pub enum CliProvider {
     /// Deterministic canned reply from a local fixture; no network, no key.
     Offline,
+    /// Direct Anthropic Messages API call; the key comes from the
+    /// environment variable named by `--key-env` (default
+    /// `ANTHROPIC_API_KEY`).
+    Anthropic,
 }
+
+/// The default `--key-env` name for the Anthropic provider when the flag
+/// is absent.
+const ANTHROPIC_KEY_ENV_DEFAULT: &str = "ANTHROPIC_API_KEY";
 
 /// Flags shared by `complete` and `stream`.
 #[derive(Debug, clap::Args)]
@@ -71,14 +80,17 @@ pub struct CallArgs {
     #[arg(long, value_enum, default_value_t = CliProvider::Offline)]
     pub provider: CliProvider,
 
-    /// The provider endpoint URL. Operator-supplied data, accepted and
-    /// recorded; the offline provider does not use it.
+    /// The provider endpoint URL. Operator data; the offline provider does
+    /// not use it, and the Anthropic provider defaults to its public
+    /// Messages endpoint when this flag is absent.
     #[arg(long)]
     pub endpoint: Option<String>,
 
     /// Name of the environment variable holding the API key. The key itself
     /// is read only from that variable, never from argv; the offline
-    /// provider ignores this flag and reads no secret.
+    /// provider ignores this flag and reads no secret. For `--provider
+    /// anthropic` it defaults to `ANTHROPIC_API_KEY` when the flag is
+    /// absent.
     #[arg(long = "key-env")]
     pub key_env: Option<String>,
 
@@ -131,26 +143,42 @@ enum Exit {
 }
 
 fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
-    // Accepted and recorded; the offline provider does not use the endpoint.
-    let _endpoint = args.endpoint.as_deref();
-    let _timeout_secs = args.timeout_secs;
-
     let mut req = read_request(args.request.as_deref()).map_err(|_| Exit::Usage)?;
     if streaming {
         req.stream = true;
     }
 
-    let reply = load_reply(args.fixture.as_deref()).map_err(|_| Exit::Usage)?;
-    let provider = OfflineProvider::new(reply);
-
+    let timeout = std::time::Duration::from_secs(args.timeout_secs);
     // The key is read only from the named environment variable, and only for
     // providers that need one; the offline provider reads no secret, so an
-    // unset `--key-env` name never fails here. Later providers add their
-    // arms alongside `Offline` (which is why this is a match, not an `if`).
-    #[allow(unreachable_patterns)]
-    let key: Option<String> = match args.provider {
+    // unset `--key-env` name never fails there. Each provider chooses its
+    // own default variable name when `--key-env` is absent (anthropic:
+    // `ANTHROPIC_API_KEY`).
+    let provider: Box<dyn Provider> = match args.provider {
+        CliProvider::Offline => {
+            let reply = load_reply(args.fixture.as_deref()).map_err(|_| Exit::Usage)?;
+            Box::new(OfflineProvider::new(reply))
+        }
+        CliProvider::Anthropic => {
+            let endpoint = args
+                .endpoint
+                .as_deref()
+                .unwrap_or(DEFAULT_ENDPOINT)
+                .to_string();
+            Box::new(AnthropicProvider::new(endpoint, timeout))
+        }
+    };
+    let key_env_default = match args.provider {
         CliProvider::Offline => None,
-        _ => args
+        CliProvider::Anthropic => Some(ANTHROPIC_KEY_ENV_DEFAULT),
+    };
+    let key: Option<String> = match (args.provider, key_env_default) {
+        (CliProvider::Offline, _) => None,
+        (_, Some(default_name)) => {
+            let name = args.key_env.as_deref().unwrap_or(default_name);
+            std::env::var(name).ok().filter(|value| !value.is_empty())
+        }
+        (_, None) => args
             .key_env
             .as_deref()
             .map(|name| std::env::var(name).unwrap_or_default())

@@ -20,11 +20,13 @@
 //!   relevant, a status code, a retry delay, or a byte length) — never free
 //!   text from a provider.
 
+pub mod anthropic;
 pub mod cli;
 pub mod error;
 pub mod provider;
 pub mod types;
 
+pub use anthropic::AnthropicProvider;
 pub use error::GatewayError;
 pub use provider::{OfflineProvider, Provider};
 pub use types::{ContentPart, Message, Request, Response, Role, StreamEvent, ToolDef, Usage};

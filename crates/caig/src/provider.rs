@@ -104,8 +104,9 @@ pub fn parse_sse_line(line: &str) -> Option<StreamEvent> {
 }
 
 /// The `data:` payload of one SSE line, under the framing rules of
-/// [`parse_sse_line`].
-fn sse_data_payload(line: &str) -> Option<&str> {
+/// [`parse_sse_line`]. Adapters that map payloads themselves (slice 04)
+/// call this directly.
+pub fn sse_data_payload(line: &str) -> Option<&str> {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() || line.starts_with(':') {
         return None;
