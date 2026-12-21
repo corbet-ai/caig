@@ -58,23 +58,30 @@ impl GatewayError {
         }
     }
 
-    /// This failure as `caih`'s [`ErrorInfo`], the record journals keep.
-    ///
-    /// [`ErrorInfo`] has a kind, a process exit code and a byte length, so
-    /// some detail stays here: the HTTP status of [`Self::Provider`] and the
-    /// delay of [`Self::RateLimited`] are not carried (an HTTP status is no
-    /// exit code). It has no kind for [`Self::Unsupported`], which becomes
-    /// `harness_error` like a provider failure.
+    /// This failure as [`caih`](https://git.corbet.ch/corbet-ai/caih)'s
+    /// [`ErrorInfo`], for journals: the kind, with the HTTP status of
+    /// [`Self::Provider`], the delay of [`Self::RateLimited`] and the length of
+    /// [`Self::Unparsable`]. [`Self::Network`] and [`Self::Transport`] are one
+    /// kind there.
     pub fn to_error_info(&self) -> ErrorInfo {
-        ErrorInfo::new(match self {
+        let mut info = ErrorInfo::new(match self {
             GatewayError::Auth => ErrorKind::AuthError,
             GatewayError::RateLimited { .. } => ErrorKind::RateLimit,
             GatewayError::PaymentRequired => ErrorKind::PaymentRequired,
             GatewayError::QuotaExceeded => ErrorKind::QuotaExceeded,
             GatewayError::Network | GatewayError::Transport => ErrorKind::NetworkError,
-            GatewayError::Provider { .. } | GatewayError::Unsupported => ErrorKind::HarnessError,
+            GatewayError::Provider { .. } => ErrorKind::HarnessError,
+            GatewayError::Unsupported => ErrorKind::Unsupported,
             GatewayError::Unparsable { len } => return ErrorInfo::unparsable(*len),
-        })
+        });
+        match self {
+            GatewayError::Provider { status } => info.http_status = Some(*status),
+            GatewayError::RateLimited { retry_after_secs } => {
+                info.retry_after_secs = *retry_after_secs;
+            }
+            _ => {}
+        }
+        info
     }
 
     /// True when the source reported that this offer is exhausted or
@@ -126,17 +133,22 @@ mod tests {
             ErrorKind::NetworkError,
             ErrorKind::HarnessError,
             ErrorKind::Unparsable,
-            ErrorKind::HarnessError,
+            ErrorKind::Unsupported,
             ErrorKind::NetworkError,
         ];
         let variants = every_variant();
         assert_eq!(variants.len(), kinds.len());
         for (err, kind) in variants.iter().zip(kinds) {
             let info = err.to_error_info();
-            let expected = match err {
-                GatewayError::Unparsable { len } => ErrorInfo::unparsable(*len),
-                _ => ErrorInfo::new(kind),
-            };
+            let mut expected = ErrorInfo::new(kind);
+            match err {
+                GatewayError::Unparsable { len } => expected.length = Some(*len),
+                GatewayError::Provider { status } => expected.http_status = Some(*status),
+                GatewayError::RateLimited { retry_after_secs } => {
+                    expected.retry_after_secs = *retry_after_secs;
+                }
+                _ => {}
+            }
             assert_eq!(info, expected, "{err:?}");
             // A caller that falls back on exhaustion sees the same answer.
             assert_eq!(info.kind.is_exhaustion(), err.is_exhaustion(), "{err:?}");

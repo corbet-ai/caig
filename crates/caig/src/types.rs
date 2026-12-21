@@ -356,7 +356,10 @@ pub(crate) fn passable_url(url: &str) -> Result<&str, GatewayError> {
         .parse::<ureq::http::Uri>()
         .ok()
         .filter(|uri| matches!(uri.scheme_str(), Some("http" | "https")))
-        .and_then(|uri| uri.authority().map(|a| !a.as_str().contains('@')));
+        .and_then(|uri| {
+            let named = uri.host().is_some_and(|host| !host.is_empty());
+            uri.authority().map(|a| named && !a.as_str().contains('@'))
+        });
     if plain == Some(true) {
         Ok(url)
     } else {

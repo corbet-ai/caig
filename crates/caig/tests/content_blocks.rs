@@ -199,6 +199,8 @@ fn a_url_with_login_details_or_no_web_address_is_refused_by_both() {
         "file:///etc/hostname",
         "data:text/plain,x",
         "//example.com/a",
+        "http://:80/a",
+        "https://:443",
         "example.com/a",
         "https://exa mple.com/a",
         " https://example.com/a",

@@ -80,9 +80,10 @@ cargo build --release --locked -p caig
   `caig`. One that is not `http(s)` with a host, or that holds login
   details, is `unsupported`.
 - `GatewayError::to_error_info` gives a failure as
-  [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals.
-  The HTTP status and the retry delay have no field there; `unsupported`
-  becomes `harness_error`.
+  [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals,
+  with the HTTP status, the retry delay and the length where there is one.
+  `caih` still writes the kind `unsupported` as `harness_error`, until every
+  reader of its journals knows it.
 - Numbers in a request and in a reply's tool arguments go through without
   rounding (serde_json's `arbitrary_precision`, which Cargo also
   turns on for every other user of serde_json in the same build).
