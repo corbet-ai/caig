@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::fmt;
 
+use caih::{ErrorInfo, ErrorKind};
 use serde::{Deserialize, Serialize};
 
 /// A failure of a direct gateway call, classified without provider prose.
@@ -57,6 +58,25 @@ impl GatewayError {
         }
     }
 
+    /// This failure as `caih`'s [`ErrorInfo`], the record journals keep.
+    ///
+    /// [`ErrorInfo`] has a kind, a process exit code and a byte length, so
+    /// some detail stays here: the HTTP status of [`Self::Provider`] and the
+    /// delay of [`Self::RateLimited`] are not carried (an HTTP status is no
+    /// exit code). It has no kind for [`Self::Unsupported`], which becomes
+    /// `harness_error` like a provider failure.
+    pub fn to_error_info(&self) -> ErrorInfo {
+        ErrorInfo::new(match self {
+            GatewayError::Auth => ErrorKind::AuthError,
+            GatewayError::RateLimited { .. } => ErrorKind::RateLimit,
+            GatewayError::PaymentRequired => ErrorKind::PaymentRequired,
+            GatewayError::QuotaExceeded => ErrorKind::QuotaExceeded,
+            GatewayError::Network | GatewayError::Transport => ErrorKind::NetworkError,
+            GatewayError::Provider { .. } | GatewayError::Unsupported => ErrorKind::HarnessError,
+            GatewayError::Unparsable { len } => return ErrorInfo::unparsable(*len),
+        })
+    }
+
     /// True when the source reported that this offer is exhausted or
     /// rate-limited right now, so a caller may fall back to another offer.
     pub fn is_exhaustion(&self) -> bool {
@@ -93,6 +113,35 @@ impl Error for GatewayError {}
 #[cfg(test)]
 mod tests {
     use super::GatewayError;
+
+    #[test]
+    fn to_error_info_maps_every_variant() {
+        use caih::{ErrorInfo, ErrorKind};
+        let kinds = [
+            ErrorKind::AuthError,
+            ErrorKind::RateLimit,
+            ErrorKind::RateLimit,
+            ErrorKind::PaymentRequired,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::NetworkError,
+            ErrorKind::HarnessError,
+            ErrorKind::Unparsable,
+            ErrorKind::HarnessError,
+            ErrorKind::NetworkError,
+        ];
+        let variants = every_variant();
+        assert_eq!(variants.len(), kinds.len());
+        for (err, kind) in variants.iter().zip(kinds) {
+            let info = err.to_error_info();
+            let expected = match err {
+                GatewayError::Unparsable { len } => ErrorInfo::unparsable(*len),
+                _ => ErrorInfo::new(kind),
+            };
+            assert_eq!(info, expected, "{err:?}");
+            // A caller that falls back on exhaustion sees the same answer.
+            assert_eq!(info.kind.is_exhaustion(), err.is_exhaustion(), "{err:?}");
+        }
+    }
 
     /// Every variant, so the kind mapping is covered exhaustively: a new
     /// variant fails to compile here until it is listed.

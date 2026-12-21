@@ -58,6 +58,10 @@ cargo build --release --locked -p caig
   and nothing is sent, also for an OpenAI-compatible endpoint.
 - No redirect is followed, so the key and the request reach the endpoint
   only: a 3xx reply is kind `provider` (exit 1).
+- `GatewayError::to_error_info` gives a failure as
+  [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals.
+  The HTTP status and the retry delay have no field there; `unsupported`
+  becomes `harness_error`.
 - Numbers in a request and in a reply's tool arguments go through as written,
   without rounding (serde_json's `arbitrary_precision`, which Cargo also
   turns on for every other user of serde_json in the same build).
