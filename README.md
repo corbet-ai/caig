@@ -58,6 +58,14 @@ cargo build --release --locked -p caig
   and nothing is sent, also for an OpenAI-compatible endpoint.
 - No redirect is followed, so the key and the request reach the endpoint
   only: a 3xx reply is kind `provider` (exit 1).
+- A request can also set `stop_sequences`, `top_p`, `top_k`, `tool_choice`,
+  `thinking`, `effort`, `output_schema`, `service_tier`, `inference_geo`,
+  `container`, `user_id`, `cache` breakpoints, a tool's `strict` and a tool
+  result's `is_error`. The OpenAI-compatible adapter refuses as `unsupported`
+  what its API has no field for: `thinking`, `top_k`, `container`,
+  `inference_geo`, `cache` and `is_error`.
+- Thinking blocks of a reply are not kept, so a conversation that must send
+  them back cannot be carried yet.
 - `GatewayError::to_error_info` gives a failure as
   [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals.
   The HTTP status and the retry delay have no field there; `unsupported`

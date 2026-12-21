@@ -31,4 +31,7 @@ pub use anthropic::AnthropicProvider;
 pub use error::GatewayError;
 pub use openai_compat::OpenAiCompatProvider;
 pub use provider::{OfflineProvider, Provider};
-pub use types::{ContentPart, Message, Request, Response, Role, StreamEvent, ToolDef, Usage};
+pub use types::{
+    CacheBreakpoint, ContentPart, Message, Request, Response, Role, StreamEvent, Thinking,
+    ToolChoice, ToolDef, Usage,
+};

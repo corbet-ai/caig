@@ -54,6 +54,9 @@ pub enum ContentPart {
         tool_use_id: String,
         /// The result content parts, in order.
         content: Vec<ContentPart>,
+        /// Whether the tool call failed.
+        #[serde(default, skip_serializing_if = "is_unset")]
+        is_error: bool,
     },
 }
 
@@ -84,10 +87,12 @@ impl fmt::Debug for ContentPart {
             ContentPart::ToolResult {
                 tool_use_id,
                 content,
+                is_error,
             } => f
                 .debug_struct("ToolResult")
                 .field("tool_use_id", tool_use_id)
                 .field("content", content)
+                .field("is_error", is_error)
                 .finish(),
         }
     }
@@ -136,6 +141,9 @@ pub struct ToolDef {
     pub description: String,
     /// The JSON schema of the tool's input.
     pub input_schema: serde_json::Value,
+    /// Whether the provider must hold the input to the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 impl fmt::Debug for ToolDef {
@@ -157,12 +165,96 @@ fn is_unset(flag: &bool) -> bool {
     !*flag
 }
 
+/// How the model may use the offered tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// The model decides.
+    Auto {
+        /// At most one tool call in the reply.
+        #[serde(default, skip_serializing_if = "is_unset")]
+        disable_parallel_tool_use: bool,
+    },
+    /// The model must call a tool.
+    Any {
+        /// At most one tool call in the reply.
+        #[serde(default, skip_serializing_if = "is_unset")]
+        disable_parallel_tool_use: bool,
+    },
+    /// The model must call the named tool.
+    Tool {
+        /// The tool's name.
+        name: String,
+        /// At most one tool call in the reply.
+        #[serde(default, skip_serializing_if = "is_unset")]
+        disable_parallel_tool_use: bool,
+    },
+    /// The model must not call a tool.
+    None,
+}
+
+/// The thinking setting, in the Messages API's words. Which of these a model
+/// accepts is the provider's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Thinking {
+    /// Think within a token budget.
+    Enabled {
+        /// The most tokens to spend thinking.
+        budget_tokens: u32,
+        /// How thinking is shown, for example `summarized` or `omitted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+    },
+    /// Do not think.
+    Disabled,
+    /// The model decides how much to think.
+    Adaptive {
+        /// How thinking is shown, for example `summarized` or `omitted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+    },
+    /// Think only between tool calls.
+    BetweenTools,
+}
+
+/// A prompt cache breakpoint: the request is cached up to and including the
+/// block it names. `ttl` is the provider's duration word, for example `1h`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "snake_case")]
+pub enum CacheBreakpoint {
+    /// After the system material.
+    System {
+        /// How long the entry lives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<String>,
+    },
+    /// After a tool definition.
+    Tool {
+        /// Its position in `tools`.
+        index: usize,
+        /// How long the entry lives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<String>,
+    },
+    /// After a content part of a message that is not a system message.
+    Part {
+        /// The message's position in `messages`.
+        message: usize,
+        /// The part's position in that message's content.
+        part: usize,
+        /// How long the entry lives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<String>,
+    },
+}
+
 /// A gateway request. The model id is chosen by the caller from a `cai`
 /// offer and is never selected here.
 ///
 /// `Debug` is hand-written and redacted: the system instruction and every
 /// message body print as lengths, never text (see [`ContentPart`]).
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// The model to call, chosen by the caller from a `cai` offer — never
     /// selected by this crate.
@@ -189,6 +281,43 @@ pub struct Request {
     /// matched); never secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// The end user the call is made for. Unlike `metadata`, this is sent to
+    /// the provider: give an opaque id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// Texts that end the answer when the model writes one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
+    /// Nucleus sampling, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<serde_json::Number>,
+    /// Sample from the `top_k` likeliest tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// How the model may use `tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    /// The thinking setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Thinking>,
+    /// How hard the model should work, for example `low` or `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// A JSON schema the answer must follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    /// The provider's service tier word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Where inference must run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_geo: Option<String>,
+    /// A container to run in: an id, or the provider's object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<serde_json::Value>,
+    /// Prompt cache breakpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache: Vec<CacheBreakpoint>,
 }
 
 impl fmt::Debug for Request {
@@ -202,6 +331,18 @@ impl fmt::Debug for Request {
             .field("tools", &self.tools)
             .field("stream", &self.stream)
             .field("metadata", &self.metadata)
+            .field("user_id_len", &self.user_id.as_ref().map(String::len))
+            .field("stop_sequences", &self.stop_sequences.len())
+            .field("top_p", &self.top_p)
+            .field("top_k", &self.top_k)
+            .field("tool_choice", &self.tool_choice)
+            .field("thinking", &self.thinking)
+            .field("effort", &self.effort)
+            .field("output_schema", &self.output_schema.is_some())
+            .field("service_tier", &self.service_tier)
+            .field("inference_geo", &self.inference_geo)
+            .field("container", &self.container.is_some())
+            .field("cache", &self.cache)
             .finish()
     }
 }
@@ -219,11 +360,7 @@ impl Request {
                     text: "hello".to_string(),
                 }],
             }],
-            max_tokens: None,
-            temperature: None,
-            tools: Vec::new(),
-            stream: false,
-            metadata: BTreeMap::new(),
+            ..Self::default()
         }
     }
 }
@@ -263,6 +400,9 @@ pub struct Response {
     /// Why the model stopped, when it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// The stop sequence that ended the answer, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<String>,
     /// Provider-reported usage.
     #[serde(default)]
     pub usage: Usage,
@@ -280,6 +420,10 @@ impl fmt::Debug for Response {
             .field("text_len", &self.text.len())
             .field("content", &self.content)
             .field("stop_reason", &self.stop_reason)
+            .field(
+                "stop_sequence_len",
+                &self.stop_sequence.as_ref().map(String::len),
+            )
             .field("usage", &self.usage)
             .field("model_reported", &self.model_reported)
             .field("request_id", &self.request_id)
@@ -329,6 +473,9 @@ pub enum StreamEvent {
         /// Why the model stopped, when it reported one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
+        /// The stop sequence that ended the answer, when one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_sequence: Option<String>,
     },
     /// The stream failed with a structured gateway error.
     Error {
@@ -361,9 +508,16 @@ impl fmt::Debug for StreamEvent {
             StreamEvent::UsageUpdate { usage } => {
                 f.debug_struct("UsageUpdate").field("usage", usage).finish()
             }
-            StreamEvent::Done { stop_reason } => f
+            StreamEvent::Done {
+                stop_reason,
+                stop_sequence,
+            } => f
                 .debug_struct("Done")
                 .field("stop_reason", stop_reason)
+                .field(
+                    "stop_sequence_len",
+                    &stop_sequence.as_ref().map(String::len),
+                )
                 .finish(),
             StreamEvent::Error { error } => f.debug_struct("Error").field("error", error).finish(),
         }

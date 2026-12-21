@@ -236,7 +236,8 @@ fn debug_of_request_redacts_text_bodies() {
         temperature: None,
         tools: Vec::new(),
         stream: false,
-        metadata: std::collections::BTreeMap::new(),
+        metadata: Default::default(),
+        ..Default::default()
     };
     let shown = format!("{request:?}");
     assert!(!shown.contains(secret_text), "Debug leaked text: {shown}");
@@ -253,6 +254,7 @@ fn debug_of_request_redacts_text_bodies() {
             name: "lookup".to_string(),
             description: secret_text.to_string(),
             input_schema: serde_json::json!({"type": "object", "example": secret_text}),
+            strict: None,
         }],
         messages: vec![Message {
             role: Role::Assistant,
@@ -280,6 +282,7 @@ fn debug_of_response_and_stream_events_redacts_text_bodies() {
             text: secret_text.to_string(),
         }],
         stop_reason: Some("end_turn".to_string()),
+        stop_sequence: None,
         usage: Usage::default(),
         model_reported: None,
         request_id: None,

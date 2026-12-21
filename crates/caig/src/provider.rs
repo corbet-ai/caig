@@ -46,6 +46,7 @@ impl Provider for OfflineProvider {
                 text: self.reply.clone(),
             }],
             stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
             usage: Usage::default(),
             model_reported: None,
             request_id: None,
@@ -66,6 +67,7 @@ impl Provider for OfflineProvider {
         });
         sink(StreamEvent::Done {
             stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
         });
         Ok(())
     }

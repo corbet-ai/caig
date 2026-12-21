@@ -108,6 +108,7 @@ fn full_request() -> Request {
                     content: vec![ContentPart::Text {
                         text: "found".to_string(),
                     }],
+                    is_error: false,
                 }],
             },
         ],
@@ -121,9 +122,11 @@ fn full_request() -> Request {
                 "properties": {"key": {"type": "string"}},
                 "required": ["key"]
             }),
+            strict: None,
         }],
         stream: false,
         metadata: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -390,7 +393,8 @@ fn streaming_maps_deltas_usage_and_done_and_ignores_ping() {
                 }
             },
             StreamEvent::Done {
-                stop_reason: Some("tool_use".to_string())
+                stop_reason: Some("tool_use".to_string()),
+                stop_sequence: None,
             },
         ]
     );
@@ -478,4 +482,29 @@ fn an_image_in_a_system_message_is_refused_not_dropped() {
 
     assert_eq!(outcome.map(|_| ()), Err(GatewayError::Unsupported));
     assert!(seen.lock().expect("mock lock").calls.is_empty());
+}
+
+#[test]
+fn a_streamed_stop_sequence_is_reported_with_the_end() {
+    let sse = concat!(
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"stop_sequence\",\"stop_sequence\":\"END\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (provider, _) = provider_with(200, Vec::new(), sse);
+    let mut events = Vec::new();
+    provider
+        .stream(
+            &Request::default_for_test(),
+            Some(&test_key()),
+            &mut |event| events.push(event),
+        )
+        .expect("stream");
+
+    assert_eq!(
+        events.last(),
+        Some(&StreamEvent::Done {
+            stop_reason: Some("stop_sequence".to_string()),
+            stop_sequence: Some("END".to_string()),
+        })
+    );
 }

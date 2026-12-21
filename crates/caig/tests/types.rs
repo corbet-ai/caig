@@ -54,6 +54,7 @@ fn full_request() -> Request {
                     content: vec![ContentPart::Text {
                         text: "found".to_string(),
                     }],
+                    is_error: false,
                 }],
             },
         ],
@@ -67,9 +68,11 @@ fn full_request() -> Request {
                 "properties": {"key": {"type": "string"}},
                 "required": ["key"]
             }),
+            strict: None,
         }],
         stream: true,
         metadata,
+        ..Default::default()
     }
 }
 
@@ -161,6 +164,7 @@ fn response_round_trips() {
             },
         ],
         stop_reason: Some("tool_use".to_string()),
+        stop_sequence: None,
         usage: Usage {
             tokens_in: Some(11),
             tokens_out: Some(7),
@@ -176,6 +180,7 @@ fn response_round_trips() {
         text: String::new(),
         content: Vec::new(),
         stop_reason: None,
+        stop_sequence: None,
         usage: Usage::default(),
         model_reported: None,
         request_id: None,
@@ -210,8 +215,12 @@ fn every_stream_event_variant_round_trips() {
         },
         StreamEvent::Done {
             stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
         },
-        StreamEvent::Done { stop_reason: None },
+        StreamEvent::Done {
+            stop_reason: None,
+            stop_sequence: None,
+        },
         StreamEvent::Error {
             error: GatewayError::RateLimited {
                 retry_after_secs: Some(30),

@@ -33,7 +33,7 @@ pub use crate::anthropic::{HttpReply, HttpTransport};
 use crate::anthropic::{UreqTransport, read_bounded, read_line_bounded, retry_after_secs};
 use crate::error::GatewayError;
 use crate::provider::{Provider, sse_data_payload};
-use crate::types::{ContentPart, Message, Request, Response, StreamEvent, Usage};
+use crate::types::{ContentPart, Message, Request, Response, StreamEvent, ToolChoice, Usage};
 
 /// Default per-call timeout for the provider, matching the CLI default.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -155,6 +155,7 @@ impl Provider for OpenAiCompatProvider {
             if payload == "[DONE]" {
                 sink(StreamEvent::Done {
                     stop_reason: state.stop_reason.clone(),
+                    stop_sequence: None,
                 });
                 return Ok(());
             }
@@ -186,6 +187,15 @@ impl Provider for OpenAiCompatProvider {
 ///   API); `tools` only when offered; `stream_options` only when
 ///   streaming.
 pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> {
+    // Settings this API has no field for.
+    if req.thinking.is_some()
+        || req.top_k.is_some()
+        || req.container.is_some()
+        || req.inference_geo.is_some()
+        || !req.cache.is_empty()
+    {
+        return Err(GatewayError::Unsupported);
+    }
     let mut system_parts: Vec<String> = Vec::new();
     if let Some(system) = &req.system
         && !system.is_empty()
@@ -229,19 +239,66 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
     if let Some(temperature) = &req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
     }
+    if let Some(top_p) = &req.top_p {
+        body.insert("top_p".to_string(), json!(top_p));
+    }
+    if !req.stop_sequences.is_empty() {
+        body.insert("stop".to_string(), json!(req.stop_sequences));
+    }
+    if let Some(effort) = &req.effort {
+        body.insert("reasoning_effort".to_string(), json!(effort));
+    }
+    if let Some(schema) = &req.output_schema {
+        body.insert(
+            "response_format".to_string(),
+            json!({
+                "type": "json_schema",
+                "json_schema": { "name": "response", "schema": schema, "strict": true },
+            }),
+        );
+    }
+    if let Some(choice) = &req.tool_choice {
+        let (value, one_at_a_time) = match choice {
+            ToolChoice::Auto {
+                disable_parallel_tool_use,
+            } => (json!("auto"), *disable_parallel_tool_use),
+            ToolChoice::Any {
+                disable_parallel_tool_use,
+            } => (json!("required"), *disable_parallel_tool_use),
+            ToolChoice::Tool {
+                name,
+                disable_parallel_tool_use,
+            } => (
+                json!({ "type": "function", "function": { "name": name } }),
+                *disable_parallel_tool_use,
+            ),
+            ToolChoice::None => (json!("none"), false),
+        };
+        body.insert("tool_choice".to_string(), value);
+        if one_at_a_time {
+            body.insert("parallel_tool_calls".to_string(), json!(false));
+        }
+    }
+    if let Some(tier) = &req.service_tier {
+        body.insert("service_tier".to_string(), json!(tier));
+    }
+    if let Some(user_id) = &req.user_id {
+        body.insert("user".to_string(), json!(user_id));
+    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
             .iter()
             .map(|tool| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.input_schema,
-                    },
-                })
+                let mut function = json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                });
+                if let Some(strict) = tool.strict {
+                    function["strict"] = json!(strict);
+                }
+                json!({ "type": "function", "function": function })
             })
             .collect();
         body.insert("tools".to_string(), Value::Array(tools));
@@ -358,9 +415,11 @@ fn assistant_message(message: &Message) -> Result<Value, GatewayError> {
 /// The `tool` message for one tool result, keyed by the call id it answers.
 /// Any other part, and a result holding more than text, is refused.
 fn tool_message(part: &ContentPart) -> Result<Value, GatewayError> {
+    // This API has no way to say that a call failed.
     let ContentPart::ToolResult {
         tool_use_id,
         content,
+        is_error: false,
     } = part
     else {
         return Err(GatewayError::Unsupported);
@@ -468,6 +527,8 @@ pub fn map_complete_response(
             .get("finish_reason")
             .and_then(Value::as_str)
             .map(str::to_string),
+        // This API does not say which stop text fired.
+        stop_sequence: None,
         usage: parsed
             .get("usage")
             .map_or_else(Usage::default, usage_from_value),

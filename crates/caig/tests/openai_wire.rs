@@ -106,6 +106,7 @@ fn full_request() -> Request {
                     content: vec![ContentPart::Text {
                         text: "found".to_string(),
                     }],
+                    is_error: false,
                 }],
             },
         ],
@@ -119,9 +120,11 @@ fn full_request() -> Request {
                 "properties": {"key": {"type": "string"}},
                 "required": ["key"]
             }),
+            strict: None,
         }],
         stream: false,
         metadata: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -350,7 +353,8 @@ fn streaming_maps_deltas_tool_fragments_usage_and_done() {
                 }
             },
             StreamEvent::Done {
-                stop_reason: Some("tool_calls".to_string())
+                stop_reason: Some("tool_calls".to_string()),
+                stop_sequence: None,
             },
         ]
     );
@@ -470,6 +474,7 @@ fn tool_result(content: Vec<ContentPart>) -> ContentPart {
     ContentPart::ToolResult {
         tool_use_id: "call-1".to_string(),
         content,
+        is_error: false,
     }
 }
 

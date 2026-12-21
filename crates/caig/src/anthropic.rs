@@ -24,7 +24,9 @@ use serde_json::{Map, Value, json};
 
 use crate::error::GatewayError;
 use crate::provider::Provider;
-use crate::types::{ContentPart, Request, Response, Role, StreamEvent, ToolDef, Usage};
+use crate::types::{
+    CacheBreakpoint, ContentPart, Request, Response, Role, StreamEvent, ToolDef, Usage,
+};
 
 /// The public Messages endpoint host. Overriding it stays operator data
 /// (the CLI `--endpoint` flag); no private host belongs here.
@@ -260,7 +262,10 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
         system_parts.push(system.clone());
     }
     let mut messages: Vec<Value> = Vec::new();
+    // Where each request message went, for cache breakpoints.
+    let mut placed: Vec<Option<usize>> = Vec::new();
     for message in &req.messages {
+        placed.push((message.role != Role::System).then_some(messages.len()));
         match message.role {
             Role::System => {
                 for part in &message.content {
@@ -299,23 +304,116 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
     if let Some(temperature) = &req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
     }
+    if let Some(top_p) = &req.top_p {
+        body.insert("top_p".to_string(), json!(top_p));
+    }
+    if let Some(top_k) = req.top_k {
+        body.insert("top_k".to_string(), json!(top_k));
+    }
+    if !req.stop_sequences.is_empty() {
+        body.insert("stop_sequences".to_string(), json!(req.stop_sequences));
+    }
+    if let Some(thinking) = &req.thinking {
+        body.insert("thinking".to_string(), json!(thinking));
+    }
+    let mut output = Map::new();
+    if let Some(effort) = &req.effort {
+        output.insert("effort".to_string(), json!(effort));
+    }
+    if let Some(schema) = &req.output_schema {
+        output.insert(
+            "format".to_string(),
+            json!({ "type": "json_schema", "schema": schema }),
+        );
+    }
+    if !output.is_empty() {
+        body.insert("output_config".to_string(), Value::Object(output));
+    }
+    if let Some(choice) = &req.tool_choice {
+        body.insert("tool_choice".to_string(), json!(choice));
+    }
+    if let Some(tier) = &req.service_tier {
+        body.insert("service_tier".to_string(), json!(tier));
+    }
+    if let Some(geo) = &req.inference_geo {
+        body.insert("inference_geo".to_string(), json!(geo));
+    }
+    if let Some(container) = &req.container {
+        body.insert("container".to_string(), container.clone());
+    }
+    if let Some(user_id) = &req.user_id {
+        body.insert("metadata".to_string(), json!({ "user_id": user_id }));
+    }
     body.insert("messages".to_string(), Value::Array(messages));
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
             .iter()
             .map(|tool: &ToolDef| {
-                json!({
+                let mut value = json!({
                     "name": tool.name,
                     "description": tool.description,
                     "input_schema": tool.input_schema,
-                })
+                });
+                if let Some(strict) = tool.strict {
+                    value["strict"] = json!(strict);
+                }
+                value
             })
             .collect();
         body.insert("tools".to_string(), Value::Array(tools));
     }
     body.insert("stream".to_string(), json!(stream));
-    Ok(Value::Object(body))
+    let mut body = Value::Object(body);
+    for breakpoint in &req.cache {
+        mark_cached(&mut body, breakpoint, &placed)?;
+    }
+    Ok(body)
+}
+
+/// Put `cache_control` on the block `breakpoint` names. One that names no
+/// block, or a block already marked, is refused.
+fn mark_cached(
+    body: &mut Value,
+    breakpoint: &CacheBreakpoint,
+    placed: &[Option<usize>],
+) -> Result<(), GatewayError> {
+    let (block, ttl) = match breakpoint {
+        CacheBreakpoint::System { ttl } => {
+            // A plain string takes no mark: send the system material as a
+            // text block.
+            if let Some(system) = body.get_mut("system")
+                && let Some(text) = system.as_str()
+            {
+                *system = json!([{ "type": "text", "text": text }]);
+            }
+            (body.pointer_mut("/system/0"), ttl)
+        }
+        CacheBreakpoint::Tool { index, ttl } => (
+            body.get_mut("tools")
+                .and_then(|tools| tools.get_mut(*index)),
+            ttl,
+        ),
+        CacheBreakpoint::Part { message, part, ttl } => (
+            placed
+                .get(*message)
+                .copied()
+                .flatten()
+                .and_then(|at| body.get_mut("messages")?.get_mut(at))
+                .and_then(|message| message.get_mut("content")?.get_mut(*part)),
+            ttl,
+        ),
+    };
+    let block = block
+        .and_then(Value::as_object_mut)
+        .filter(|block| !block.contains_key("cache_control"))
+        .ok_or(GatewayError::Unsupported)?;
+    let mut mark = json!({ "type": "ephemeral" });
+    if let Some(ttl) = ttl {
+        mark["ttl"] = json!(ttl);
+    }
+    block.insert("cache_control".to_string(), mark);
+    Ok(())
 }
 
 /// One content part on the wire.
@@ -335,11 +433,18 @@ fn content_part_value(part: &ContentPart) -> Value {
         ContentPart::ToolResult {
             tool_use_id,
             content,
-        } => json!({
-            "type": "tool_result",
-            "tool_use_id": tool_use_id,
-            "content": content.iter().map(content_part_value).collect::<Vec<_>>(),
-        }),
+            is_error,
+        } => {
+            let mut value = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content.iter().map(content_part_value).collect::<Vec<_>>(),
+            });
+            if *is_error {
+                value["is_error"] = json!(true);
+            }
+            value
+        }
     }
 }
 
@@ -461,6 +566,10 @@ pub fn map_complete_response(
             .get("stop_reason")
             .and_then(Value::as_str)
             .map(str::to_string),
+        stop_sequence: parsed
+            .get("stop_sequence")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         usage: parsed
             .get("usage")
             .map_or_else(Usage::default, usage_from_value),
@@ -535,6 +644,7 @@ pub(crate) fn read_line_bounded(
 struct StreamState {
     usage: Usage,
     stop_reason: Option<String>,
+    stop_sequence: Option<String>,
     tool_ids: HashMap<u64, String>,
 }
 
@@ -638,6 +748,12 @@ fn handle_stream_payload(
             if let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                 state.stop_reason = Some(stop.to_string());
             }
+            if let Some(stop) = value
+                .pointer("/delta/stop_sequence")
+                .and_then(Value::as_str)
+            {
+                state.stop_sequence = Some(stop.to_string());
+            }
             sink(StreamEvent::UsageUpdate {
                 usage: state.usage.clone(),
             });
@@ -646,6 +762,7 @@ fn handle_stream_payload(
         "message_stop" => {
             sink(StreamEvent::Done {
                 stop_reason: state.stop_reason.clone(),
+                stop_sequence: state.stop_sequence.clone(),
             });
             Ok(())
         }
