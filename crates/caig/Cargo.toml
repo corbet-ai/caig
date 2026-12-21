@@ -3,6 +3,7 @@ name = "caig"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Gateway: all direct model calls, streaming and non-text included"
 publish.workspace = true
 
