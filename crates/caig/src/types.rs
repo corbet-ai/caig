@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::GatewayError;
 
-/// One part of a message's content: text, an image, a tool call the model
-/// made, or the result handed back to a tool call.
+/// One part of a message's content: text, an image, a document, the model's
+/// thinking, a tool call it made, or the result handed back to a tool call.
+///
+/// A URL in a part is passed on to the provider and never fetched here; one
+/// that is not plain `http(s)`, or holds login details, is refused.
 ///
 /// `Debug` is hand-written and redacted: a text body prints as its
 /// character count and image data as its byte length, because a caller may
@@ -38,6 +41,42 @@ pub enum ContentPart {
         media_type: String,
         /// The image bytes, base64-encoded.
         data_b64: String,
+    },
+    /// An image the provider reads from a URL.
+    ImageUrl {
+        /// Where the image is.
+        url: String,
+    },
+    /// A document, for example a PDF, carried as base64-encoded bytes.
+    Document {
+        /// The document media type, for example `application/pdf`.
+        media_type: String,
+        /// The document bytes, base64-encoded.
+        data_b64: String,
+        /// The document's title or file name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// A document the provider reads from a URL.
+    DocumentUrl {
+        /// Where the document is.
+        url: String,
+        /// The document's title or file name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// A block of the model's thinking. Hand it back unchanged: the provider
+    /// checks `signature` against it.
+    Thinking {
+        /// The thinking text; empty when the provider left it out.
+        thinking: String,
+        /// The provider's signature over the block.
+        signature: String,
+    },
+    /// Thinking the provider returned encrypted. Hand it back unchanged.
+    RedactedThinking {
+        /// The encrypted block.
+        data: String,
     },
     /// A tool call the model asked to make.
     ToolUse {
@@ -74,6 +113,37 @@ impl fmt::Debug for ContentPart {
                 .debug_struct("Image")
                 .field("media_type", media_type)
                 .field("data_b64_len", &data_b64.len())
+                .finish(),
+            ContentPart::ImageUrl { url } => f
+                .debug_struct("ImageUrl")
+                .field("url_len", &url.len())
+                .finish(),
+            ContentPart::Document {
+                media_type,
+                data_b64,
+                title,
+            } => f
+                .debug_struct("Document")
+                .field("media_type", media_type)
+                .field("data_b64_len", &data_b64.len())
+                .field("title_len", &title.as_ref().map(String::len))
+                .finish(),
+            ContentPart::DocumentUrl { url, title } => f
+                .debug_struct("DocumentUrl")
+                .field("url_len", &url.len())
+                .field("title_len", &title.as_ref().map(String::len))
+                .finish(),
+            ContentPart::Thinking {
+                thinking,
+                signature,
+            } => f
+                .debug_struct("Thinking")
+                .field("thinking_len", &thinking.len())
+                .field("signature_len", &signature.len())
+                .finish(),
+            ContentPart::RedactedThinking { data } => f
+                .debug_struct("RedactedThinking")
+                .field("data_len", &data.len())
                 .finish(),
             ContentPart::ToolUse { id, name, input } => f
                 .debug_struct("ToolUse")
@@ -156,6 +226,21 @@ impl fmt::Debug for ToolDef {
                 &serde_json::to_string(&self.input_schema).map_or(0, |s| s.len()),
             )
             .finish()
+    }
+}
+
+/// `url`, if it may be passed on to a provider: `http` or `https` with a host
+/// and no login details. The URL is never fetched here.
+pub(crate) fn passable_url(url: &str) -> Result<&str, GatewayError> {
+    let plain = url
+        .parse::<ureq::http::Uri>()
+        .ok()
+        .filter(|uri| matches!(uri.scheme_str(), Some("http" | "https")))
+        .and_then(|uri| uri.authority().map(|a| !a.as_str().contains('@')));
+    if plain == Some(true) {
+        Ok(url)
+    } else {
+        Err(GatewayError::Unsupported)
     }
 }
 
@@ -449,6 +534,17 @@ pub enum StreamEvent {
         /// The thinking text chunk.
         text: String,
     },
+    /// The signature of a thinking block, sent once when the block ends; its
+    /// text is the `thinking_delta`s since the block before.
+    ThinkingSignature {
+        /// The provider's signature over the block.
+        signature: String,
+    },
+    /// Thinking the provider returned encrypted.
+    RedactedThinking {
+        /// The encrypted block.
+        data: String,
+    },
     /// The model started calling a tool.
     ToolUseStart {
         /// The id of the tool call.
@@ -494,6 +590,14 @@ impl fmt::Debug for StreamEvent {
             StreamEvent::ThinkingDelta { text } => f
                 .debug_struct("ThinkingDelta")
                 .field("text_len", &text.len())
+                .finish(),
+            StreamEvent::ThinkingSignature { signature } => f
+                .debug_struct("ThinkingSignature")
+                .field("signature_len", &signature.len())
+                .finish(),
+            StreamEvent::RedactedThinking { data } => f
+                .debug_struct("RedactedThinking")
+                .field("data_len", &data.len())
                 .finish(),
             StreamEvent::ToolUseStart { id, name } => f
                 .debug_struct("ToolUseStart")

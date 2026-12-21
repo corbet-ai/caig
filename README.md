@@ -64,14 +64,22 @@ cargo build --release --locked -p caig
   result's `is_error`. The OpenAI-compatible adapter refuses as `unsupported`
   what its API has no field for: `thinking`, `top_k`, `container`,
   `inference_geo`, `cache` and `is_error`.
-- Thinking blocks of a reply are not kept, so a conversation that must send
-  them back cannot be carried yet.
+- Besides text, images, tool calls and results, a message can hold
+  `image_url`, `document`, `document_url`, `thinking` and
+  `redacted_thinking` parts. A reply keeps its thinking blocks, and they and
+  their signatures go back byte for byte; a stream sends a block's signature
+  as `thinking_signature` when the block ends. The OpenAI-compatible adapter
+  takes `image_url` and `document` in user messages and refuses the others
+  as `unsupported`.
+- A URL in a request is passed on to the provider and never fetched by
+  `caig`. One that is not `http(s)` with a host, or that holds login
+  details, is `unsupported`.
 - `GatewayError::to_error_info` gives a failure as
   [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals.
   The HTTP status and the retry delay have no field there; `unsupported`
   becomes `harness_error`.
-- Numbers in a request and in a reply's tool arguments go through as written,
-  without rounding (serde_json's `arbitrary_precision`, which Cargo also
+- Numbers in a request and in a reply's tool arguments go through without
+  rounding (serde_json's `arbitrary_precision`, which Cargo also
   turns on for every other user of serde_json in the same build).
 - An OpenAI-compatible request is sent whole or not at all: a part the Chat
   Completions API cannot hold (an image in a tool result or an assistant

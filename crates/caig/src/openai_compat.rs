@@ -33,7 +33,9 @@ pub use crate::anthropic::{HttpReply, HttpTransport};
 use crate::anthropic::{UreqTransport, read_bounded, read_line_bounded, retry_after_secs};
 use crate::error::GatewayError;
 use crate::provider::{Provider, sse_data_payload};
-use crate::types::{ContentPart, Message, Request, Response, StreamEvent, ToolChoice, Usage};
+use crate::types::{
+    ContentPart, Message, Request, Response, StreamEvent, ToolChoice, Usage, passable_url,
+};
 
 /// Default per-call timeout for the provider, matching the CLI default.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -357,8 +359,9 @@ fn user_messages(message: &Message) -> Result<Vec<Value>, GatewayError> {
     Ok(values)
 }
 
-/// A user message's `content`: text as [`text_value`], with an image the
-/// parts array (`text` and `image_url` entries). Anything else is refused.
+/// A user message's `content`: text as [`text_value`], otherwise the parts
+/// array (`text`, `image_url` and `file` entries). Anything else is refused:
+/// this API takes no thinking blocks and no document by URL.
 fn content_value(parts: &[ContentPart]) -> Result<Value, GatewayError> {
     if let Some(texts) = texts_of(parts) {
         return Ok(text_value(&texts));
@@ -374,9 +377,26 @@ fn content_value(parts: &[ContentPart]) -> Result<Value, GatewayError> {
                 "type": "image_url",
                 "image_url": { "url": format!("data:{media_type};base64,{data_b64}") },
             })),
-            ContentPart::ToolUse { .. } | ContentPart::ToolResult { .. } => {
-                Err(GatewayError::Unsupported)
-            }
+            ContentPart::ImageUrl { url } => Ok(json!({
+                "type": "image_url",
+                "image_url": { "url": passable_url(url)? },
+            })),
+            ContentPart::Document {
+                media_type,
+                data_b64,
+                title,
+            } => Ok(json!({
+                "type": "file",
+                "file": {
+                    "filename": title.as_deref().unwrap_or("document"),
+                    "file_data": format!("data:{media_type};base64,{data_b64}"),
+                },
+            })),
+            ContentPart::DocumentUrl { .. }
+            | ContentPart::Thinking { .. }
+            | ContentPart::RedactedThinking { .. }
+            | ContentPart::ToolUse { .. }
+            | ContentPart::ToolResult { .. } => Err(GatewayError::Unsupported),
         })
         .collect()
 }
@@ -394,7 +414,13 @@ fn assistant_message(message: &Message) -> Result<Value, GatewayError> {
                 "type": "function",
                 "function": { "name": name, "arguments": input.to_string() },
             })),
-            ContentPart::Image { .. } | ContentPart::ToolResult { .. } => {
+            ContentPart::Image { .. }
+            | ContentPart::ImageUrl { .. }
+            | ContentPart::Document { .. }
+            | ContentPart::DocumentUrl { .. }
+            | ContentPart::Thinking { .. }
+            | ContentPart::RedactedThinking { .. }
+            | ContentPart::ToolResult { .. } => {
                 return Err(GatewayError::Unsupported);
             }
         }

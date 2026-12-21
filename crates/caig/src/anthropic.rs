@@ -26,6 +26,7 @@ use crate::error::GatewayError;
 use crate::provider::Provider;
 use crate::types::{
     CacheBreakpoint, ContentPart, Request, Response, Role, StreamEvent, ToolDef, Usage,
+    passable_url,
 };
 
 /// The public Messages endpoint host. Overriding it stays operator data
@@ -286,7 +287,11 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
                 };
                 messages.push(json!({
                     "role": role,
-                    "content": message.content.iter().map(content_part_value).collect::<Vec<_>>(),
+                    "content": message
+                        .content
+                        .iter()
+                        .map(content_part_value)
+                        .collect::<Result<Vec<_>, _>>()?,
                 }));
             }
         }
@@ -372,7 +377,8 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
 }
 
 /// Put `cache_control` on the block `breakpoint` names. One that names no
-/// block, or a block already marked, is refused.
+/// block, a block already marked, or a thinking block (which takes no mark)
+/// is refused.
 fn mark_cached(
     body: &mut Value,
     breakpoint: &CacheBreakpoint,
@@ -406,7 +412,13 @@ fn mark_cached(
     };
     let block = block
         .and_then(Value::as_object_mut)
-        .filter(|block| !block.contains_key("cache_control"))
+        .filter(|block| {
+            !block.contains_key("cache_control")
+                && !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+        })
         .ok_or(GatewayError::Unsupported)?;
     let mut mark = json!({ "type": "ephemeral" });
     if let Some(ttl) = ttl {
@@ -417,8 +429,8 @@ fn mark_cached(
 }
 
 /// One content part on the wire.
-fn content_part_value(part: &ContentPart) -> Value {
-    match part {
+fn content_part_value(part: &ContentPart) -> Result<Value, GatewayError> {
+    Ok(match part {
         ContentPart::Text { text } => json!({ "type": "text", "text": text }),
         ContentPart::Image {
             media_type,
@@ -427,6 +439,29 @@ fn content_part_value(part: &ContentPart) -> Value {
             "type": "image",
             "source": { "type": "base64", "media_type": media_type, "data": data_b64 },
         }),
+        ContentPart::ImageUrl { url } => json!({
+            "type": "image",
+            "source": { "type": "url", "url": passable_url(url)? },
+        }),
+        ContentPart::Document {
+            media_type,
+            data_b64,
+            title,
+        } => document_value(
+            json!({ "type": "base64", "media_type": media_type, "data": data_b64 }),
+            title.as_deref(),
+        ),
+        ContentPart::DocumentUrl { url, title } => document_value(
+            json!({ "type": "url", "url": passable_url(url)? }),
+            title.as_deref(),
+        ),
+        ContentPart::Thinking {
+            thinking,
+            signature,
+        } => json!({ "type": "thinking", "thinking": thinking, "signature": signature }),
+        ContentPart::RedactedThinking { data } => {
+            json!({ "type": "redacted_thinking", "data": data })
+        }
         ContentPart::ToolUse { id, name, input } => json!({
             "type": "tool_use", "id": id, "name": name, "input": input,
         }),
@@ -438,19 +473,31 @@ fn content_part_value(part: &ContentPart) -> Value {
             let mut value = json!({
                 "type": "tool_result",
                 "tool_use_id": tool_use_id,
-                "content": content.iter().map(content_part_value).collect::<Vec<_>>(),
+                "content": content
+                    .iter()
+                    .map(content_part_value)
+                    .collect::<Result<Vec<_>, _>>()?,
             });
             if *is_error {
                 value["is_error"] = json!(true);
             }
             value
         }
+    })
+}
+
+/// A `document` block around `source`.
+fn document_value(source: Value, title: Option<&str>) -> Value {
+    let mut value = json!({ "type": "document", "source": source });
+    if let Some(title) = title {
+        value["title"] = json!(title);
     }
+    value
 }
 
 /// One reply content block as a provider-neutral part. Blocks the neutral
-/// model cannot hold (thinking, server-tool results) are skipped, never
-/// rendered as text.
+/// model cannot hold (server-tool results) are skipped, never rendered as
+/// text.
 fn content_part_from_value(block: &Value) -> Option<ContentPart> {
     match block.get("type")?.as_str()? {
         "text" => Some(ContentPart::Text {
@@ -459,6 +506,13 @@ fn content_part_from_value(block: &Value) -> Option<ContentPart> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+        }),
+        "thinking" => Some(ContentPart::Thinking {
+            thinking: string_at(block, "thinking"),
+            signature: string_at(block, "signature"),
+        }),
+        "redacted_thinking" => Some(ContentPart::RedactedThinking {
+            data: string_at(block, "data"),
         }),
         "tool_use" => Some(ContentPart::ToolUse {
             id: block
@@ -475,6 +529,15 @@ fn content_part_from_value(block: &Value) -> Option<ContentPart> {
         }),
         _ => None,
     }
+}
+
+/// The string at `key`, or empty.
+fn string_at(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Provider usage on the wire (`input_tokens`, `output_tokens`,
@@ -646,6 +709,8 @@ struct StreamState {
     stop_reason: Option<String>,
     stop_sequence: Option<String>,
     tool_ids: HashMap<u64, String>,
+    /// The signature of each open thinking block, by block index.
+    signatures: HashMap<u64, String>,
 }
 
 impl StreamState {
@@ -685,22 +750,32 @@ fn handle_stream_payload(
             Ok(())
         }
         "content_block_start" => {
-            let block = value.get("content_block");
-            if block.and_then(|b| b.get("type")).and_then(Value::as_str) == Some("tool_use") {
-                let block = block.expect("tool_use block checked above");
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
-                state.tool_ids.insert(index, id.clone());
-                sink(StreamEvent::ToolUseStart { id, name });
+            let Some(block) = value.get("content_block") else {
+                return Ok(());
+            };
+            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    let id = string_at(block, "id");
+                    state.tool_ids.insert(index, id.clone());
+                    sink(StreamEvent::ToolUseStart {
+                        id,
+                        name: string_at(block, "name"),
+                    });
+                }
+                Some("thinking") => {
+                    let text = string_at(block, "thinking");
+                    if !text.is_empty() {
+                        sink(StreamEvent::ThinkingDelta { text });
+                    }
+                    state
+                        .signatures
+                        .insert(index, string_at(block, "signature"));
+                }
+                Some("redacted_thinking") => sink(StreamEvent::RedactedThinking {
+                    data: string_at(block, "data"),
+                }),
+                _ => {}
             }
             Ok(())
         }
@@ -736,8 +811,28 @@ fn handle_stream_payload(
                             .to_string(),
                     });
                 }
-                // signature_delta and anything new: no neutral event.
+                // Held until the block ends.
+                "signature_delta" => {
+                    let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(delta) = delta {
+                        state
+                            .signatures
+                            .entry(index)
+                            .or_default()
+                            .push_str(&string_at(delta, "signature"));
+                    }
+                }
+                // Anything new: no neutral event.
                 _ => {}
+            }
+            Ok(())
+        }
+        "content_block_stop" => {
+            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(signature) = state.signatures.remove(&index)
+                && !signature.is_empty()
+            {
+                sink(StreamEvent::ThinkingSignature { signature });
             }
             Ok(())
         }
