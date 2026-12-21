@@ -377,7 +377,7 @@ fn usage_from_value(value: &Value) -> Usage {
 }
 
 /// The `retry-after` header (seconds) when present and parseable.
-fn retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
+pub(crate) fn retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
@@ -466,7 +466,7 @@ pub fn map_complete_response(
 
 /// Read `reader` to the end, refusing more than `max` bytes. An IO
 /// failure is a transport failure: [`GatewayError::Network`].
-fn read_bounded(reader: &mut dyn Read, max: usize) -> Result<Vec<u8>, GatewayError> {
+pub(crate) fn read_bounded(reader: &mut dyn Read, max: usize) -> Result<Vec<u8>, GatewayError> {
     let mut bytes = Vec::new();
     reader
         .take(max as u64 + 1)
@@ -482,7 +482,7 @@ fn read_bounded(reader: &mut dyn Read, max: usize) -> Result<Vec<u8>, GatewayErr
 /// the caller needs — the SSE payload extractor strips any `\r`), or
 /// `None` at clean EOF. A line past `max` bytes fails instead of growing
 /// the buffer without bound.
-fn read_line_bounded(
+pub(crate) fn read_line_bounded(
     reader: &mut BufReader<Box<dyn Read + Send>>,
     max: usize,
 ) -> Result<Option<String>, GatewayError> {

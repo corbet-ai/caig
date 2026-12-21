@@ -1,0 +1,681 @@
+//! The OpenAI-compatible Chat Completions adapter: a direct call to
+//! `POST {endpoint}/v1/chat/completions`, in both modes, behind the
+//! [`Provider`](crate::provider::Provider) trait.
+//!
+//! This wire shape is the de-facto standard of local runtimes (llama.cpp,
+//! vLLM, LM Studio) as well as of the hosted OpenAI API, so it is the first
+//! vendor-neutral adapter. The endpoint is operator data with no default:
+//! constructing the provider without one fails with
+//! [`GatewayError::Unsupported`], never a guessed host.
+//!
+//! Wire contract: header `Authorization: Bearer <key>` only when a key
+//! exists (a local runtime is typically keyless), `content-type:
+//! application/json`; body `model`, `messages`, optional `max_tokens` and
+//! `temperature`, `tools` (function shape), `stream`, and
+//! `stream_options: { include_usage: true }` when streaming. Replies map
+//! `choices[0].message.content` (string or parts), `tool_calls`,
+//! `finish_reason` and `usage`; streamed deltas map to
+//! [`StreamEvent`]s until `data: [DONE]`.
+//!
+//! The HTTP leg is the [`HttpTransport`] seam from the Messages adapter
+//! (slice 04), so tests inject canned replies without a network; error
+//! classification reuses the same fixed [`GatewayError`] kinds and never
+//! surfaces provider prose.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::BufReader;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+pub use crate::anthropic::{HttpReply, HttpTransport};
+use crate::anthropic::{UreqTransport, read_bounded, read_line_bounded, retry_after_secs};
+use crate::error::GatewayError;
+use crate::provider::{Provider, sse_data_payload};
+use crate::types::{ContentPart, Message, Request, Response, StreamEvent, Usage};
+
+/// Default per-call timeout for the provider, matching the CLI default.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Cap on a non-streaming reply body read into memory.
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Cap on one streamed SSE line, so a hostile or broken peer cannot make
+/// the line buffer grow without bound.
+const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
+
+/// The OpenAI-compatible provider: direct calls to
+/// `POST /v1/chat/completions` on `endpoint`, with `timeout` bounding each
+/// call.
+pub struct OpenAiCompatProvider {
+    /// The endpoint base URL (no trailing path); `/v1/chat/completions`
+    /// is appended per call.
+    pub endpoint: String,
+    /// Per-call timeout, handed to the default transport at construction.
+    pub timeout: Duration,
+    transport: Box<dyn HttpTransport>,
+}
+
+impl fmt::Debug for OpenAiCompatProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never renders a key: the provider holds none between calls.
+        f.debug_struct("OpenAiCompatProvider")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiCompatProvider {
+    /// A provider for `endpoint`, or [`GatewayError::Unsupported`] when the
+    /// operator named no endpoint: there is no default host to guess.
+    pub fn try_new(
+        endpoint: Option<impl Into<String>>,
+        timeout: Duration,
+    ) -> Result<Self, GatewayError> {
+        let endpoint = endpoint.ok_or(GatewayError::Unsupported)?;
+        Ok(Self::new(endpoint, timeout))
+    }
+
+    /// A provider calling `endpoint` over the production `ureq` transport.
+    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
+        Self::with_transport(endpoint, timeout, Box::new(UreqTransport::new(timeout)))
+    }
+
+    /// A provider calling `endpoint` over an injected `transport` (tests).
+    pub fn with_transport(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        transport: Box<dyn HttpTransport>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            timeout,
+            transport,
+        }
+    }
+
+    fn completions_url(&self) -> String {
+        format!(
+            "{}/v1/chat/completions",
+            self.endpoint.trim_end_matches('/')
+        )
+    }
+
+    /// Send one request. The key is optional here: an absent or empty key
+    /// sends no `Authorization` header (a local runtime needs none).
+    fn send(
+        &self,
+        req: &Request,
+        key: Option<&str>,
+        stream: bool,
+    ) -> Result<HttpReply, GatewayError> {
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(key) = key.filter(|value| !value.is_empty()) {
+            headers.push(("authorization".to_string(), format!("Bearer {key}")));
+        }
+        self.transport.post(
+            &self.completions_url(),
+            &headers,
+            &request_body(req, stream),
+        )
+    }
+}
+
+impl Provider for OpenAiCompatProvider {
+    fn complete(&self, req: &Request, key: Option<&str>) -> Result<Response, GatewayError> {
+        let mut reply = self.send(req, key, false)?;
+        let bytes = read_bounded(&mut reply.body, MAX_BODY_BYTES)?;
+        map_complete_response(reply.status, &reply.headers, &bytes)
+    }
+
+    fn stream(
+        &self,
+        req: &Request,
+        key: Option<&str>,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<(), GatewayError> {
+        let mut reply = self.send(req, key, true)?;
+        if reply.status >= 400 {
+            // An error reply is a JSON error body, not an SSE stream.
+            let bytes = read_bounded(&mut reply.body, MAX_BODY_BYTES)?;
+            return Err(map_http_error(reply.status, &reply.headers, &bytes));
+        }
+        let mut reader = BufReader::new(reply.body);
+        let mut state = StreamState::default();
+        while let Some(line) = read_line_bounded(&mut reader, MAX_STREAM_LINE_BYTES)? {
+            let Some(payload) = sse_data_payload(&line) else {
+                continue;
+            };
+            let payload = payload.trim();
+            if payload == "[DONE]" {
+                sink(StreamEvent::Done {
+                    stop_reason: state.stop_reason.clone(),
+                });
+                return Ok(());
+            }
+            handle_stream_payload(payload, &mut state, sink)?;
+        }
+        Ok(())
+    }
+}
+
+/// Build the Chat Completions request body for `req`. Pure and
+/// unit-tested.
+///
+/// - System material (the `system` field plus `role: system` messages,
+///   text parts only) becomes one leading `system` message, joined with
+///   blank lines.
+/// - A message whose parts are all text carries a plain string `content`;
+///   any image part switches it to the parts array, with the image as a
+///   `data:` URL.
+/// - Assistant tool calls become `tool_calls`; tool results become `tool`
+///   messages keyed by `tool_call_id`.
+/// - `max_tokens` is sent only when the caller set one (optional on this
+///   API); `tools` only when offered; `stream_options` only when
+///   streaming.
+pub fn request_body(req: &Request, stream: bool) -> Value {
+    let mut system_parts: Vec<String> = Vec::new();
+    if let Some(system) = &req.system
+        && !system.is_empty()
+    {
+        system_parts.push(system.clone());
+    }
+    let mut messages: Vec<Value> = Vec::new();
+    for message in &req.messages {
+        match message.role {
+            crate::types::Role::System => {
+                for part in &message.content {
+                    if let ContentPart::Text { text } = part
+                        && !text.is_empty()
+                    {
+                        system_parts.push(text.clone());
+                    }
+                }
+            }
+            crate::types::Role::User => messages.push(json!({
+                "role": "user",
+                "content": content_value(&message.content),
+            })),
+            crate::types::Role::Assistant => messages.push(assistant_message(message)),
+            crate::types::Role::Tool => messages.extend(tool_messages(message)),
+        }
+    }
+    if !system_parts.is_empty() {
+        messages.insert(
+            0,
+            json!({ "role": "system", "content": system_parts.join("\n\n") }),
+        );
+    }
+
+    let mut body = Map::new();
+    body.insert("model".to_string(), json!(req.model));
+    body.insert("messages".to_string(), Value::Array(messages));
+    if let Some(max_tokens) = req.max_tokens {
+        body.insert("max_tokens".to_string(), json!(max_tokens));
+    }
+    if let Some(temperature) = req.temperature {
+        body.insert("temperature".to_string(), json!(temperature));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                    },
+                })
+            })
+            .collect();
+        body.insert("tools".to_string(), Value::Array(tools));
+    }
+    body.insert("stream".to_string(), json!(stream));
+    if stream {
+        body.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": true }),
+        );
+    }
+    Value::Object(body)
+}
+
+/// The text of a part list, concatenated in order.
+fn text_of(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One message's content on the wire: the plain string when every part is
+/// text, else the parts array (`text` and `image_url` entries). Parts the
+/// content array cannot carry (tool calls and results) travel in their
+/// own message fields.
+fn content_value(parts: &[ContentPart]) -> Value {
+    let has_non_text = parts
+        .iter()
+        .any(|part| !matches!(part, ContentPart::Text { .. }));
+    if !has_non_text {
+        return json!(text_of(parts));
+    }
+    let rendered: Vec<Value> = parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(json!({ "type": "text", "text": text })),
+            ContentPart::Image {
+                media_type,
+                data_b64,
+            } => Some(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{media_type};base64,{data_b64}") },
+            })),
+            _ => None,
+        })
+        .collect();
+    Value::Array(rendered)
+}
+
+/// One assistant message: its text as `content` (null when it only calls
+/// tools) plus any `tool_calls`.
+fn assistant_message(message: &Message) -> Value {
+    let text = text_of(&message.content);
+    let tool_calls: Vec<Value> = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolUse { id, name, input } => Some(json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": input.to_string() },
+            })),
+            _ => None,
+        })
+        .collect();
+    let mut value = Map::new();
+    value.insert("role".to_string(), json!("assistant"));
+    if text.is_empty() && !tool_calls.is_empty() {
+        value.insert("content".to_string(), Value::Null);
+    } else {
+        value.insert("content".to_string(), json!(text));
+    }
+    if !tool_calls.is_empty() {
+        value.insert("tool_calls".to_string(), Value::Array(tool_calls));
+    }
+    Value::Object(value)
+}
+
+/// The `tool` messages answering a tool-result message: one per result,
+/// keyed by the call id it answers.
+fn tool_messages(message: &Message) -> Vec<Value> {
+    message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolResult {
+                tool_use_id,
+                content,
+            } => Some(json!({
+                "role": "tool",
+                "tool_call_id": tool_use_id,
+                "content": text_of(content),
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Provider usage on the wire (`prompt_tokens`, `completion_tokens`,
+/// `prompt_tokens_details.cached_tokens`) as neutral [`Usage`]; absent
+/// counters stay `None`.
+fn usage_from_value(value: &Value) -> Usage {
+    Usage {
+        tokens_in: value.get("prompt_tokens").and_then(Value::as_u64),
+        tokens_out: value.get("completion_tokens").and_then(Value::as_u64),
+        tokens_cached: value
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64),
+        cost: None,
+    }
+}
+
+/// Classify an HTTP reply: an `insufficient_quota` error code is quota
+/// exhaustion whatever the status, then 401/403 → auth, 402 → payment
+/// required, 429 → rate limited (with any `retry-after`), everything else
+/// → provider with its status.
+fn map_http_error(status: u16, headers: &[(String, String)], body: &[u8]) -> GatewayError {
+    if let Ok(value) = serde_json::from_slice::<Value>(body)
+        && error_code(&value) == Some("insufficient_quota")
+    {
+        return GatewayError::QuotaExceeded;
+    }
+    match status {
+        401 | 403 => GatewayError::Auth,
+        402 => GatewayError::PaymentRequired,
+        429 => GatewayError::RateLimited {
+            retry_after_secs: retry_after_secs(headers),
+        },
+        other => GatewayError::Provider { status: other },
+    }
+}
+
+/// The `error.code` of a parsed reply, when it carries an error object.
+fn error_code(value: &Value) -> Option<&str> {
+    value
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+}
+
+/// Map a non-streaming reply body to a [`Response`], or classify the
+/// failure. A malformed success body is [`GatewayError::Unparsable`] with
+/// the byte length only.
+pub fn map_complete_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Response, GatewayError> {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(if status >= 400 {
+                map_http_error(status, headers, body)
+            } else {
+                GatewayError::Unparsable { len: body.len() }
+            });
+        }
+    };
+    if status >= 400 || parsed.get("error").is_some_and(Value::is_object) {
+        return Err(map_http_error(status, headers, body));
+    }
+    let Some(choice) = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return Err(GatewayError::Unparsable { len: body.len() });
+    };
+    let message = choice.get("message");
+    let mut content: Vec<ContentPart> = Vec::new();
+    if let Some(value) = message.and_then(|message| message.get("content")) {
+        content.extend(content_from_value(value));
+    }
+    if let Some(tool_calls) = message
+        .and_then(|message| message.get("tool_calls"))
+        .and_then(Value::as_array)
+    {
+        content.extend(tool_calls.iter().filter_map(tool_use_from_value));
+    }
+    let text: String = content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    Ok(Response {
+        text,
+        content,
+        stop_reason: choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        usage: parsed
+            .get("usage")
+            .map_or_else(Usage::default, usage_from_value),
+        model_reported: parsed
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        request_id: parsed.get("id").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+/// Reply `message.content` as neutral parts: a bare string is one text
+/// part; an array keeps its `text` entries and skips the rest.
+fn content_from_value(value: &Value) -> Vec<ContentPart> {
+    match value {
+        Value::String(text) => vec![ContentPart::Text { text: text.clone() }],
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .map(|part| ContentPart::Text {
+                text: part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// One reply `tool_calls[]` entry as a [`ContentPart::ToolUse`]. The
+/// arguments string is JSON by contract; anything else is kept verbatim as
+/// a JSON string rather than dropped.
+fn tool_use_from_value(call: &Value) -> Option<ContentPart> {
+    let function = call.get("function");
+    let arguments = function
+        .and_then(|function| function.get("arguments"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let input = if arguments.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(arguments).unwrap_or_else(|_| json!(arguments))
+    };
+    Some(ContentPart::ToolUse {
+        id: call
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        name: function
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        input,
+    })
+}
+
+/// State carried across one stream: usage merged from chunks, the last
+/// `finish_reason`, tool-call ids by fragment index, and the ids already
+/// announced.
+#[derive(Default)]
+struct StreamState {
+    usage: Usage,
+    stop_reason: Option<String>,
+    tool_ids: HashMap<u64, String>,
+    started: HashSet<String>,
+}
+
+impl StreamState {
+    fn merge_usage(&mut self, value: &Value) {
+        let seen = usage_from_value(value);
+        if seen.tokens_in.is_some() {
+            self.usage.tokens_in = seen.tokens_in;
+        }
+        if seen.tokens_out.is_some() {
+            self.usage.tokens_out = seen.tokens_out;
+        }
+        if seen.tokens_cached.is_some() {
+            self.usage.tokens_cached = seen.tokens_cached;
+        }
+    }
+}
+
+/// Map one SSE `data:` payload to stream events. Unknown chunk fields are
+/// ignored; an `error` object is a returned [`GatewayError`], classified
+/// without any provider prose.
+fn handle_stream_payload(
+    payload: &str,
+    state: &mut StreamState,
+    sink: &mut dyn FnMut(StreamEvent),
+) -> Result<(), GatewayError> {
+    let value: Value = serde_json::from_str(payload)
+        .map_err(|_| GatewayError::Unparsable { len: payload.len() })?;
+    if let Some(error) = value.get("error").filter(|error| error.is_object()) {
+        return Err(stream_error(error));
+    }
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(text) = delta.get("content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    sink(StreamEvent::TextDelta {
+                        text: text.to_string(),
+                    });
+                }
+                if let Some(fragments) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for fragment in fragments {
+                        handle_tool_fragment(fragment, state, sink);
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                state.stop_reason = Some(reason.to_string());
+            }
+        }
+    }
+    if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+        state.merge_usage(usage);
+        sink(StreamEvent::UsageUpdate {
+            usage: state.usage.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// One streamed `tool_calls[]` fragment: the first fragment of a call id
+/// announces the call, every argument fragment feeds its input.
+fn handle_tool_fragment(
+    fragment: &Value,
+    state: &mut StreamState,
+    sink: &mut dyn FnMut(StreamEvent),
+) {
+    let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(id) = fragment
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        state.tool_ids.insert(index, id.to_string());
+    }
+    let id = state.tool_ids.get(&index).cloned().unwrap_or_default();
+    let function = fragment.get("function");
+    if !id.is_empty() && state.started.insert(id.clone()) {
+        sink(StreamEvent::ToolUseStart {
+            id: id.clone(),
+            name: function
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    if let Some(arguments) = function
+        .and_then(|function| function.get("arguments"))
+        .and_then(Value::as_str)
+        && !arguments.is_empty()
+    {
+        sink(StreamEvent::ToolInputDelta {
+            id,
+            partial_json: arguments.to_string(),
+        });
+    }
+}
+
+/// Classify a streamed `error` object by its code and type.
+fn stream_error(error: &Value) -> GatewayError {
+    let code = error.get("code").and_then(Value::as_str);
+    let kind = error.get("type").and_then(Value::as_str);
+    if code == Some("insufficient_quota") {
+        return GatewayError::QuotaExceeded;
+    }
+    if kind == Some("authentication_error") || code == Some("invalid_api_key") {
+        return GatewayError::Auth;
+    }
+    if matches!(kind, Some("rate_limit_error" | "rate_limit_exceeded"))
+        || code == Some("rate_limit_exceeded")
+    {
+        return GatewayError::RateLimited {
+            retry_after_secs: None,
+        };
+    }
+    // Anything unrecognised: a provider failure with no usable status; the
+    // provider strings themselves are never propagated.
+    GatewayError::Provider { status: 500 }
+}
+
+/// The default timeout, exposed for the CLI's documentation.
+pub fn default_timeout() -> Duration {
+    DEFAULT_TIMEOUT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Message, Role};
+
+    #[test]
+    fn no_endpoint_is_unsupported() {
+        let err = OpenAiCompatProvider::try_new(None::<String>, DEFAULT_TIMEOUT)
+            .expect_err("no endpoint must fail");
+        assert_eq!(err, GatewayError::Unsupported);
+        assert_eq!(err.kind(), "unsupported");
+    }
+
+    #[test]
+    fn an_endpoint_is_accepted_and_the_url_is_appended() {
+        let provider = OpenAiCompatProvider::try_new(
+            Some("http://127.0.0.1:8080/".to_string()),
+            DEFAULT_TIMEOUT,
+        )
+        .expect("endpoint given");
+        assert_eq!(
+            provider.completions_url(),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn max_tokens_is_optional_and_stream_options_only_when_streaming() {
+        let req = Request::default_for_test();
+        let body = request_body(&req, false);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("stream_options").is_none());
+        assert_eq!(body["messages"][0]["content"], "hello");
+        let body = request_body(&req, true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn system_material_leads_the_message_list() {
+        let mut req = Request::default_for_test();
+        req.system = Some("be brief".to_string());
+        req.messages.insert(
+            0,
+            Message {
+                role: Role::System,
+                content: vec![ContentPart::Text {
+                    text: "second".to_string(),
+                }],
+            },
+        );
+        let body = request_body(&req, false);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "be brief\n\nsecond");
+        assert_eq!(body["messages"].as_array().expect("messages").len(), 2);
+    }
+}

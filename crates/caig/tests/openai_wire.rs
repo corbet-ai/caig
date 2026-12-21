@@ -1,0 +1,424 @@
+//! Offline wire tests for the OpenAI-compatible adapter: request body
+//! shape, non-streaming reply mapping, error classification, the streaming
+//! event sequence, and keyless operation against the mock transport. No
+//! network and no real key anywhere.
+
+use std::io::{Cursor, Read};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use caig::openai_compat::{HttpReply, HttpTransport, map_complete_response, request_body};
+use caig::{
+    ContentPart, GatewayError, Message, OpenAiCompatProvider, Provider, Request, Role, StreamEvent,
+    ToolDef, Usage,
+};
+
+/// A provider-shaped key assembled from pieces on separate lines, so no
+/// single source line carries a key-shaped literal (RULES.md).
+fn test_key() -> String {
+    let part_a = "sk-proj-";
+    let part_b = "test-only-not-a-";
+    let part_c = "real-key-0123456789";
+    format!("{part_a}{part_b}{part_c}")
+}
+
+/// One recorded transport call.
+type RecordedCall = (String, Vec<(String, String)>, serde_json::Value);
+
+/// What the mock transport last saw, and what it answers.
+struct Seen {
+    calls: Vec<RecordedCall>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// A canned-reply transport recording every call.
+struct MockTransport(Arc<Mutex<Seen>>);
+
+impl HttpTransport for MockTransport {
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &serde_json::Value,
+    ) -> Result<HttpReply, GatewayError> {
+        let mut seen = self.0.lock().expect("mock lock");
+        seen.calls
+            .push((url.to_string(), headers.to_vec(), body.clone()));
+        Ok(HttpReply {
+            status: seen.status,
+            headers: seen.headers.clone(),
+            body: Box::new(Cursor::new(seen.body.clone())) as Box<dyn Read + Send>,
+        })
+    }
+}
+
+fn provider_with(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: &str,
+) -> (OpenAiCompatProvider, Arc<Mutex<Seen>>) {
+    let seen = Arc::new(Mutex::new(Seen {
+        calls: Vec::new(),
+        status,
+        headers,
+        body: body.as_bytes().to_vec(),
+    }));
+    let provider = OpenAiCompatProvider::with_transport(
+        "http://127.0.0.1:8080",
+        Duration::from_secs(5),
+        Box::new(MockTransport(seen.clone())),
+    );
+    (provider, seen)
+}
+
+fn full_request() -> Request {
+    Request {
+        model: "local-model".to_string(),
+        system: Some("be brief".to_string()),
+        messages: vec![
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Text {
+                        text: "what is this?".to_string(),
+                    },
+                    ContentPart::Image {
+                        media_type: "image/png".to_string(),
+                        data_b64: "iVBORw==".to_string(),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentPart::ToolUse {
+                    id: "call-1".to_string(),
+                    name: "lookup".to_string(),
+                    input: serde_json::json!({"key": "value"}),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_use_id: "call-1".to_string(),
+                    content: vec![ContentPart::Text {
+                        text: "found".to_string(),
+                    }],
+                }],
+            },
+        ],
+        max_tokens: None,
+        temperature: None,
+        tools: vec![ToolDef {
+            name: "lookup".to_string(),
+            description: "look a key up".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"]
+            }),
+        }],
+        stream: false,
+        metadata: Default::default(),
+    }
+}
+
+#[test]
+fn request_body_plain_text_is_a_string() {
+    let req = Request::default_for_test();
+    let body = request_body(&req, false);
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"], "hello");
+    assert_eq!(body["stream"], false);
+}
+
+#[test]
+fn request_body_image_part_switches_to_parts_array_with_data_url() {
+    let body = request_body(&full_request(), false);
+    // Index 0 is the leading system message.
+    let content = body["messages"][1]["content"]
+        .as_array()
+        .expect("parts array when an image is present");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "what is this?");
+    assert_eq!(content[1]["type"], "image_url");
+    assert_eq!(
+        content[1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw=="
+    );
+}
+
+#[test]
+fn request_body_maps_tools_and_tool_messages() {
+    let body = request_body(&full_request(), false);
+    let tools = body["tools"].as_array().expect("tools array");
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["function"]["name"], "lookup");
+    assert_eq!(tools[0]["function"]["description"], "look a key up");
+    assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+
+    let messages = body["messages"].as_array().expect("messages");
+    // system, user, assistant, tool
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], "be brief");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], serde_json::Value::Null);
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(messages[2]["tool_calls"][0]["type"], "function");
+    assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "lookup");
+    assert_eq!(
+        messages[2]["tool_calls"][0]["function"]["arguments"],
+        "{\"key\":\"value\"}"
+    );
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call-1");
+    assert_eq!(messages[3]["content"], "found");
+}
+
+#[test]
+fn request_body_stream_options_only_when_streaming() {
+    let req = Request::default_for_test();
+    assert!(request_body(&req, false).get("stream_options").is_none());
+    let body = request_body(&req, true);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn request_body_omits_max_tokens_when_unset_and_keeps_it_when_set() {
+    let mut req = Request::default_for_test();
+    assert!(request_body(&req, false).get("max_tokens").is_none());
+    req.max_tokens = Some(128);
+    assert_eq!(request_body(&req, false)["max_tokens"], 128);
+}
+
+const STRING_BODY: &str = r#"{"id":"chatcmpl-1","model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}"#;
+
+#[test]
+fn complete_maps_string_content_and_usage() {
+    let (provider, seen) = provider_with(200, Vec::new(), STRING_BODY);
+    let response = provider
+        .complete(&full_request(), Some(&test_key()))
+        .expect("complete");
+    assert_eq!(response.text, "Hello there");
+    assert_eq!(response.stop_reason.as_deref(), Some("stop"));
+    assert_eq!(response.model_reported.as_deref(), Some("local-model"));
+    assert_eq!(response.request_id.as_deref(), Some("chatcmpl-1"));
+    assert_eq!(
+        response.usage,
+        Usage {
+            tokens_in: Some(11),
+            tokens_out: Some(7),
+            tokens_cached: Some(3),
+            cost: None,
+        }
+    );
+
+    let seen = seen.lock().expect("mock lock");
+    let (url, headers, body) = &seen.calls[0];
+    assert_eq!(url, "http://127.0.0.1:8080/v1/chat/completions");
+    assert!(
+        headers
+            .iter()
+            .any(|(n, v)| n == "authorization" && v == &format!("Bearer {}", test_key())),
+        "key sent only as the Authorization header: {headers:?}"
+    );
+    assert_eq!(body["stream"], false);
+}
+
+#[test]
+fn complete_is_keyless_without_a_key() {
+    let (provider, seen) = provider_with(200, Vec::new(), STRING_BODY);
+    for key in [None, Some("")] {
+        let response = provider
+            .complete(&full_request(), key)
+            .expect("keyless complete");
+        assert_eq!(response.text, "Hello there");
+    }
+    let mut events = Vec::new();
+    provider
+        .stream(&full_request(), None, &mut |e| events.push(e))
+        .expect("keyless stream");
+    let seen = seen.lock().expect("mock lock");
+    assert_eq!(seen.calls.len(), 3);
+    assert!(
+        seen.calls
+            .iter()
+            .all(|(_, headers, _)| !headers.iter().any(|(n, _)| n == "authorization")),
+        "no Authorization header without a key"
+    );
+}
+
+const PARTS_BODY: &str = r#"{"id":"chatcmpl-2","model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":[{"type":"text","text":"Look: "},{"type":"text","text":"done"}],"tool_calls":[{"id":"call-9","type":"function","function":{"name":"lookup","arguments":"{\"key\":\"value\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+
+#[test]
+fn complete_maps_parts_content_and_tool_calls() {
+    let (provider, _seen) = provider_with(200, Vec::new(), PARTS_BODY);
+    let response = provider.complete(&full_request(), None).expect("complete");
+    assert_eq!(response.text, "Look: done");
+    assert_eq!(
+        response.content,
+        vec![
+            ContentPart::Text {
+                text: "Look: ".to_string()
+            },
+            ContentPart::Text {
+                text: "done".to_string()
+            },
+            ContentPart::ToolUse {
+                id: "call-9".to_string(),
+                name: "lookup".to_string(),
+                input: serde_json::json!({"key": "value"}),
+            },
+        ]
+    );
+    assert_eq!(response.stop_reason.as_deref(), Some("tool_calls"));
+}
+
+#[test]
+fn complete_without_usage_leaves_every_counter_none() {
+    let body = r#"{"id":"x","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+    let (provider, _seen) = provider_with(200, Vec::new(), body);
+    let response = provider.complete(&full_request(), None).expect("complete");
+    assert_eq!(response.usage, Usage::default());
+}
+
+const SSE_TRANSCRIPT: &str = concat!(
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello, \"},\"finish_reason\":null}]}\n",
+    "\n",
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":null}]}\n",
+    "\n",
+    ": keep-alive\n",
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-7\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"key\\\":\"}}]},\"finish_reason\":null}]}\n",
+    "\n",
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"va\\\"}\"}}]},\"finish_reason\":null}]}\n",
+    "\n",
+    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n",
+    "\n",
+    "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":19,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n",
+    "\n",
+    "data: [DONE]\n",
+    "\n",
+);
+
+#[test]
+fn streaming_maps_deltas_tool_fragments_usage_and_done() {
+    let (provider, seen) = provider_with(200, Vec::new(), SSE_TRANSCRIPT);
+    let mut events = Vec::new();
+    provider
+        .stream(&full_request(), None, &mut |e| events.push(e))
+        .expect("stream");
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::TextDelta {
+                text: "Hello, ".to_string()
+            },
+            StreamEvent::TextDelta {
+                text: "world".to_string()
+            },
+            StreamEvent::ToolUseStart {
+                id: "call-7".to_string(),
+                name: "lookup".to_string()
+            },
+            StreamEvent::ToolInputDelta {
+                id: "call-7".to_string(),
+                partial_json: "{\"key\":".to_string()
+            },
+            StreamEvent::ToolInputDelta {
+                id: "call-7".to_string(),
+                partial_json: "\"va\"}".to_string()
+            },
+            StreamEvent::UsageUpdate {
+                usage: Usage {
+                    tokens_in: Some(11),
+                    tokens_out: Some(19),
+                    tokens_cached: Some(3),
+                    cost: None,
+                }
+            },
+            StreamEvent::Done {
+                stop_reason: Some("tool_calls".to_string())
+            },
+        ]
+    );
+    let seen = seen.lock().expect("mock lock");
+    assert_eq!(seen.calls[0].2["stream"], true);
+}
+
+#[test]
+fn error_bodies_map_by_status_and_code_without_provider_text() {
+    let message = "fixture message detail that must not leak";
+    // (status, response headers, error body, expected kind)
+    type ErrorCase = (u16, Vec<(String, String)>, String, GatewayError);
+    let cases: Vec<ErrorCase> = vec![
+        (
+            401,
+            Vec::new(),
+            format!(
+                r#"{{"error":{{"message":"{message}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
+            ),
+            GatewayError::Auth,
+        ),
+        (
+            429,
+            vec![("retry-after".to_string(), "42".to_string())],
+            format!(
+                r#"{{"error":{{"message":"{message}","type":"rate_limit_error","code":"rate_limit_exceeded"}}}}"#
+            ),
+            GatewayError::RateLimited {
+                retry_after_secs: Some(42),
+            },
+        ),
+        (
+            429,
+            Vec::new(),
+            format!(
+                r#"{{"error":{{"message":"{message}","type":"insufficient_quota","code":"insufficient_quota"}}}}"#
+            ),
+            GatewayError::QuotaExceeded,
+        ),
+        (
+            503,
+            Vec::new(),
+            format!(r#"{{"error":{{"message":"{message}","type":null,"code":null}}}}"#),
+            GatewayError::Provider { status: 503 },
+        ),
+    ];
+    for (status, headers, body, expected) in cases {
+        let (provider, _seen) = provider_with(status, headers, &body);
+        let err = provider
+            .complete(&full_request(), None)
+            .expect_err("error reply fails");
+        assert_eq!(err, expected, "status {status}");
+        assert!(
+            !err.to_string().contains(message),
+            "no provider text: {err}"
+        );
+        assert!(
+            !format!("{err:?}").contains(message),
+            "no provider text: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn insufficient_quota_streams_as_quota_exceeded() {
+    let body = concat!(
+        "data: {\"error\":{\"message\":\"fixture message detail\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}\n",
+        "\n",
+    );
+    let (provider, _seen) = provider_with(200, Vec::new(), body);
+    let err = provider
+        .stream(&full_request(), None, &mut |_| {})
+        .expect_err("error chunk fails the stream");
+    assert_eq!(err, GatewayError::QuotaExceeded);
+}
+
+#[test]
+fn malformed_success_body_is_unparsable_with_length_only() {
+    let err = map_complete_response(200, &[], b"not json at all").expect_err("malformed");
+    assert_eq!(err, GatewayError::Unparsable { len: 15 });
+    assert_eq!(err.kind(), "unparsable");
+}

@@ -23,10 +23,12 @@
 pub mod anthropic;
 pub mod cli;
 pub mod error;
+pub mod openai_compat;
 pub mod provider;
 pub mod types;
 
 pub use anthropic::AnthropicProvider;
 pub use error::GatewayError;
+pub use openai_compat::OpenAiCompatProvider;
 pub use provider::{OfflineProvider, Provider};
 pub use types::{ContentPart, Message, Request, Response, Role, StreamEvent, ToolDef, Usage};

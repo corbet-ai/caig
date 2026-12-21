@@ -15,6 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT};
 use crate::error::GatewayError;
+use crate::openai_compat::OpenAiCompatProvider;
 use crate::provider::{OfflineProvider, Provider};
 use crate::types::Request;
 
@@ -63,6 +64,10 @@ pub enum CliProvider {
     /// environment variable named by `--key-env` (default
     /// `ANTHROPIC_API_KEY`).
     Anthropic,
+    /// Direct OpenAI-compatible Chat Completions call (local runtimes such
+    /// as llama.cpp, vLLM, LM Studio); `--endpoint` is required and the key
+    /// is optional (named by `--key-env`; an unset variable means keyless).
+    OpenaiCompat,
 }
 
 /// The default `--key-env` name for the Anthropic provider when the flag
@@ -81,8 +86,9 @@ pub struct CallArgs {
     pub provider: CliProvider,
 
     /// The provider endpoint URL. Operator data; the offline provider does
-    /// not use it, and the Anthropic provider defaults to its public
-    /// Messages endpoint when this flag is absent.
+    /// not use it, the Anthropic provider defaults to its public Messages
+    /// endpoint when this flag is absent, and `--provider openai-compat`
+    /// requires it (there is no default host to guess).
     #[arg(long)]
     pub endpoint: Option<String>,
 
@@ -90,7 +96,9 @@ pub struct CallArgs {
     /// is read only from that variable, never from argv; the offline
     /// provider ignores this flag and reads no secret. For `--provider
     /// anthropic` it defaults to `ANTHROPIC_API_KEY` when the flag is
-    /// absent.
+    /// absent. For `--provider openai-compat` there is no default and an
+    /// unset variable means keyless: the request goes out without an
+    /// `Authorization` header (local runtimes need none).
     #[arg(long = "key-env")]
     pub key_env: Option<String>,
 
@@ -167,9 +175,13 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
                 .to_string();
             Box::new(AnthropicProvider::new(endpoint, timeout))
         }
+        CliProvider::OpenaiCompat => Box::new(
+            OpenAiCompatProvider::try_new(args.endpoint.as_deref(), timeout)
+                .map_err(Exit::Gateway)?,
+        ),
     };
     let key_env_default = match args.provider {
-        CliProvider::Offline => None,
+        CliProvider::Offline | CliProvider::OpenaiCompat => None,
         CliProvider::Anthropic => Some(ANTHROPIC_KEY_ENV_DEFAULT),
     };
     let key: Option<String> = match (args.provider, key_env_default) {
