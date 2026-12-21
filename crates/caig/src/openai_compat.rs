@@ -74,7 +74,10 @@ impl OpenAiCompatProvider {
         endpoint: Option<impl Into<String>>,
         timeout: Duration,
     ) -> Result<Self, GatewayError> {
-        let endpoint = endpoint.ok_or(GatewayError::Unsupported)?;
+        let endpoint: String = endpoint.ok_or(GatewayError::Unsupported)?.into();
+        if endpoint.is_empty() {
+            return Err(GatewayError::Unsupported);
+        }
         Ok(Self::new(endpoint, timeout))
     }
 
@@ -632,6 +635,14 @@ mod tests {
     fn no_endpoint_is_unsupported() {
         let err = OpenAiCompatProvider::try_new(None::<String>, DEFAULT_TIMEOUT)
             .expect_err("no endpoint must fail");
+        assert_eq!(err, GatewayError::Unsupported);
+        assert_eq!(err.kind(), "unsupported");
+    }
+
+    #[test]
+    fn empty_endpoint_is_unsupported() {
+        let err = OpenAiCompatProvider::try_new(Some(String::new()), DEFAULT_TIMEOUT)
+            .expect_err("empty endpoint must fail");
         assert_eq!(err, GatewayError::Unsupported);
         assert_eq!(err.kind(), "unsupported");
     }

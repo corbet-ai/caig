@@ -24,10 +24,11 @@ use caig::{
 /// A provider-shaped fake key assembled from pieces on separate lines
 /// (RULES.md): each `let part_...` line is a declared assembly site.
 fn boundary_key() -> String {
-    let part_a = "sk-ant-api03-";
-    let part_b = "boundary-test-";
-    let part_c = "0000000000";
-    format!("{part_a}{part_b}{part_c}")
+    let part_a = "sk";
+    let part_b = "-ant-api03-";
+    let part_c = "boundary-test-";
+    let part_d = "0000000000";
+    format!("{part_a}{part_b}{part_c}{part_d}")
 }
 
 const CANNED_REPLY: &str = r#"{"id":"msg_boundary","type":"message","role":"assistant","content":[{"type":"text","text":"boundary answer"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
@@ -105,6 +106,39 @@ fn run_child(args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> (Option<i32>,
     {
         let mut pipe = child.stdin.take().expect("stdin");
         pipe.write_all(stdin.as_bytes()).expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait for caig");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Run the child with stdin held open and nothing written: a correct run
+/// rejects an invalid `--key-env` before reading stdin, so it exits while
+/// stdin is still open (and unwritten). Returns `None` for the exit code
+/// when the child had to be killed after the deadline.
+fn run_child_with_open_stdin(args: &[&str]) -> (Option<i32>, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caig"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caig");
+    let _stdin_stays_open = child.stdin.take().expect("stdin");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("kill blocked child");
+            let _ = child.wait();
+            return (None, String::new(), String::new());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let out = child.wait_with_output().expect("wait for caig");
     (
@@ -300,6 +334,21 @@ fn a_request_file_with_a_key_field_is_refused_before_any_call() {
         assert_eq!(stderr.trim(), r#"{"kind":"unsupported"}"#, "{field}");
         assert!(stdout.is_empty(), "{field}: unexpected stdout: {stdout}");
         assert_no_connection(&listener);
+    }
+}
+
+#[test]
+fn invalid_key_env_is_rejected_before_reading_stdin() {
+    for name in ["PATH", "HOME", ""] {
+        // Stdin stays open with nothing written: reaching this assertion
+        // (exit 2, quickly) proves validation preceded the stdin read.
+        let (code, _stdout, stderr) =
+            run_child_with_open_stdin(&["complete", "--provider", "anthropic", "--key-env", name]);
+        assert_eq!(
+            code,
+            Some(2),
+            "--key-env {name:?} must exit 2 before reading stdin: {stderr}"
+        );
     }
 }
 

@@ -107,6 +107,9 @@ pub fn parse_sse_line(line: &str) -> Option<StreamEvent> {
 /// [`parse_sse_line`]. Adapters that map payloads themselves (slice 04)
 /// call this directly.
 pub fn sse_data_payload(line: &str) -> Option<&str> {
+    // Tolerate a line ending as either `\n` or `\r\n` (or a lone trailing
+    // `\r`): strip the `\n` first so the `\r` of a CRLF ending is exposed.
+    let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() || line.starts_with(':') {
         return None;
@@ -189,5 +192,9 @@ mod tests {
         assert_eq!(sse_data_payload("data:hello"), Some("hello"));
         assert_eq!(sse_data_payload("data:  x"), Some(" x"));
         assert_eq!(sse_data_payload("data: [DONE]"), Some("[DONE]"));
+        assert_eq!(sse_data_payload("data: hello\r\n"), Some("hello"));
+        assert_eq!(sse_data_payload("data: hello\n"), Some("hello"));
+        assert_eq!(sse_data_payload("data: hello\r"), Some("hello"));
+        assert_eq!(sse_data_payload("data: [DONE]\r\n"), Some("[DONE]"));
     }
 }

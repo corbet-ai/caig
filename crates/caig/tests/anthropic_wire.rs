@@ -18,10 +18,11 @@ use caig::{
 /// A provider-shaped key assembled from pieces on separate lines, so no
 /// single source line carries a key-shaped literal (RULES.md).
 fn test_key() -> String {
-    let part_a = "sk-ant-api03-";
-    let part_b = "test-only-not-a-";
-    let part_c = "real-key-0123456789";
-    format!("{part_a}{part_b}{part_c}")
+    let part_a = "sk";
+    let part_b = "-ant-api03-";
+    let part_c = "test-only-not-a-";
+    let part_d = "real-key-0123456789";
+    format!("{part_a}{part_b}{part_c}{part_d}")
 }
 
 /// One recorded transport call.
@@ -395,6 +396,26 @@ fn streaming_maps_deltas_usage_and_done_and_ignores_ping() {
     );
     let seen = seen.lock().expect("mock lock");
     assert_eq!(seen.calls[0].2["stream"], true);
+}
+
+#[test]
+fn crlf_stream_lines_do_not_leak_into_the_payload() {
+    // A malformed payload over CRLF: the Unparsable length counts the
+    // payload only ("not-json"), never the line ending it arrived with.
+    let (provider, _seen) = provider_with(200, Vec::new(), "data: not-json\r\n\r\n");
+    let err = provider
+        .stream(&full_request(), Some(&test_key()), &mut |_| {})
+        .expect_err("malformed CRLF payload fails the stream");
+    assert_eq!(err, GatewayError::Unparsable { len: 8 });
+
+    // A well-formed payload over CRLF still maps to its event.
+    let (provider, _seen) =
+        provider_with(200, Vec::new(), "data: {\"type\":\"message_stop\"}\r\n\r\n");
+    let mut events = Vec::new();
+    provider
+        .stream(&full_request(), Some(&test_key()), &mut |e| events.push(e))
+        .expect("CRLF stream");
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
 }
 
 #[test]

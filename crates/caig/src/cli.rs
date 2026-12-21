@@ -151,6 +151,11 @@ enum Exit {
 }
 
 fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
+    // Validate `--key-env` before reading the request: an invalid name
+    // exits 2 immediately, without waiting on stdin.
+    if let Some(name) = args.key_env.as_deref() {
+        check_key_env_name(name)?;
+    }
     let request_text = read_request_text(args.request.as_deref()).map_err(|_| Exit::Usage)?;
     // Keys enter only via `--key-env`: a request carrying a key-shaped field
     // is refused before any provider is built or called.
@@ -158,9 +163,6 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     let mut req: Request = serde_json::from_str(&request_text).map_err(|_| Exit::Usage)?;
     if streaming {
         req.stream = true;
-    }
-    if let Some(name) = args.key_env.as_deref() {
-        check_key_env_name(name)?;
     }
 
     let timeout = std::time::Duration::from_secs(args.timeout_secs);

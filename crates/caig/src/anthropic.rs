@@ -478,8 +478,8 @@ pub(crate) fn read_bounded(reader: &mut dyn Read, max: usize) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-/// Read one `\n`-terminated line (returned without the newline handling
-/// the caller needs — the SSE payload extractor strips any `\r`), or
+/// Read one `\n`-terminated line (with its terminator still attached —
+/// the SSE payload extractor strips `\n` and any preceding `\r`), or
 /// `None` at clean EOF. A line past `max` bytes fails instead of growing
 /// the buffer without bound.
 pub(crate) fn read_line_bounded(

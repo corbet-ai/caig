@@ -21,6 +21,7 @@ pub enum GatewayError {
     Auth,
     /// The provider asked the caller to slow down; `retry_after_secs` is the
     /// provider-stated delay when it gave one.
+    #[serde(rename = "rate_limit")]
     RateLimited { retry_after_secs: Option<u64> },
     /// The account has no credit or plan covering this call.
     PaymentRequired,
@@ -131,6 +132,31 @@ mod tests {
                 "unsupported",
                 "transport",
             ]
+        );
+    }
+
+    #[test]
+    fn serde_kind_matches_kind_for_every_variant() {
+        for err in every_variant() {
+            let value = serde_json::to_value(&err).expect("serialize GatewayError");
+            assert_eq!(
+                value["kind"].as_str(),
+                Some(err.kind()),
+                "{err:?} serialized as {value}"
+            );
+            let decoded: GatewayError =
+                serde_json::from_value(value).expect("deserialize GatewayError");
+            assert_eq!(decoded, err);
+        }
+        // The stable wire name is the one `kind()` and CLI stderr use.
+        let decoded: GatewayError =
+            serde_json::from_str(r#"{"kind":"rate_limit","retry_after_secs":7}"#)
+                .expect("rate_limit wire form");
+        assert_eq!(
+            decoded,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(7)
+            }
         );
     }
 

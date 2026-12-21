@@ -16,10 +16,11 @@ use caig::{
 /// A provider-shaped key assembled from pieces on separate lines, so no
 /// single source line carries a key-shaped literal (RULES.md).
 fn test_key() -> String {
-    let part_a = "sk-proj-";
-    let part_b = "test-only-not-a-";
-    let part_c = "real-key-0123456789";
-    format!("{part_a}{part_b}{part_c}")
+    let part_a = "sk";
+    let part_b = "-proj-";
+    let part_c = "test-only-not-a-";
+    let part_d = "real-key-0123456789";
+    format!("{part_a}{part_b}{part_c}{part_d}")
 }
 
 /// One recorded transport call.
@@ -401,6 +402,17 @@ fn error_bodies_map_by_status_and_code_without_provider_text() {
             "no provider text: {err:?}"
         );
     }
+}
+
+#[test]
+fn crlf_stream_lines_do_not_leak_into_the_payload() {
+    // A malformed payload over CRLF: the Unparsable length counts the
+    // payload only ("not-json"), never the line ending it arrived with.
+    let (provider, _seen) = provider_with(200, Vec::new(), "data: not-json\r\n\r\n");
+    let err = provider
+        .stream(&full_request(), None, &mut |_| {})
+        .expect_err("malformed CRLF payload fails the stream");
+    assert_eq!(err, GatewayError::Unparsable { len: 8 });
 }
 
 #[test]
