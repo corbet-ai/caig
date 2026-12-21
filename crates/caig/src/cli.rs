@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use caik::{Holder, KeyKind, Registry};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT};
+use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT, key_may_go_to};
 use crate::error::GatewayError;
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::provider::{OfflineProvider, Provider};
@@ -238,6 +238,19 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     // A key named by id must be there; only `--key-env` may go without.
     if key.is_none() && args.key_id.is_some() && !matches!(args.provider, CliProvider::Offline) {
         return Err(Exit::Gateway(GatewayError::Auth));
+    }
+    // The providers refuse this too; here the reason can be said.
+    if key.is_some()
+        && args
+            .endpoint
+            .as_deref()
+            .is_some_and(|endpoint| !key_may_go_to(endpoint))
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "caig: a key is sent over https, or over http to this machine only"
+        );
+        return Err(Exit::Usage);
     }
 
     let mut stdout = io::BufWriter::new(io::stdout());

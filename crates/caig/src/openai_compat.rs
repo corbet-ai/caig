@@ -30,7 +30,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 pub use crate::anthropic::{HttpReply, HttpTransport};
-use crate::anthropic::{UreqTransport, read_bounded, read_line_bounded, retry_after_secs};
+use crate::anthropic::{
+    UreqTransport, key_may_go_to, read_bounded, read_line_bounded, retry_after_secs,
+};
 use crate::error::GatewayError;
 use crate::provider::{Provider, sse_data_payload};
 use crate::types::{
@@ -117,14 +119,15 @@ impl OpenAiCompatProvider {
         stream: bool,
     ) -> Result<HttpReply, GatewayError> {
         let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let url = self.completions_url();
         if let Some(key) = key.filter(|value| !value.is_empty()) {
+            if !key_may_go_to(&url) {
+                return Err(GatewayError::Unsupported);
+            }
             headers.push(("authorization".to_string(), format!("Bearer {key}")));
         }
-        self.transport.post(
-            &self.completions_url(),
-            &headers,
-            &request_body(req, stream)?,
-        )
+        self.transport
+            .post(&url, &headers, &request_body(req, stream)?)
     }
 }
 

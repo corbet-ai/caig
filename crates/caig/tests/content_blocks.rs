@@ -30,7 +30,7 @@ impl HttpTransport for Canned {
 
 fn answering(body: &str) -> AnthropicProvider {
     AnthropicProvider::with_transport(
-        "http://unused.invalid",
+        "https://unused.invalid",
         Duration::from_secs(5),
         Box::new(Canned(Mutex::new(body.to_string()))),
     )

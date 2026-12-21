@@ -315,3 +315,71 @@ fn a_key_named_by_id_and_absent_stops_before_anything_is_sent() {
         }
     }
 }
+
+#[test]
+fn a_key_goes_over_plain_http_to_this_machine_only() {
+    // `.invalid` never resolves; 192.0.2.1 is a documentation address.
+    for endpoint in [
+        "http://provider.invalid",
+        "HTTP://192.0.2.1:9",
+        "http://127.0.0.1@192.0.2.1:9",
+        "http://localhost.invalid",
+        "provider.invalid:9",
+    ] {
+        for provider in ["anthropic", "openai-compat"] {
+            let args = [
+                "complete",
+                "--provider",
+                provider,
+                "--endpoint",
+                endpoint,
+                "--key-env",
+                "CAIG_TEST_KEY",
+            ];
+            let out = caig(&args, &[("CAIG_TEST_KEY", "not-a-real-value")]);
+            let shown = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{provider} {endpoint}: {shown}");
+            assert!(
+                shown.contains("over https"),
+                "{provider} {endpoint}: {shown}"
+            );
+            assert!(!shown.contains("not-a-real"), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_call_to_this_machine_takes_no_proxy() {
+    for provider in ["anthropic", "openai-compat"] {
+        let (endpoint, head) = refusing_provider();
+        let proxy = Bystander::new();
+        let proxy_url = proxy.url();
+        let args = [
+            "complete",
+            "--provider",
+            provider,
+            "--endpoint",
+            &endpoint,
+            "--key-env",
+            "CAIG_TEST_KEY",
+            "--timeout-secs",
+            "10",
+        ];
+        let out = caig(
+            &args,
+            &[
+                ("CAIG_TEST_KEY", "not-a-real-value"),
+                ("HTTP_PROXY", &proxy_url),
+                ("http_proxy", &proxy_url),
+                ("ALL_PROXY", &proxy_url),
+            ],
+        );
+        // The proxy first: had it been used, the endpoint would hear nothing.
+        proxy.check(provider);
+        assert_eq!(out.status.code(), Some(1), "{provider}");
+        let lines = head
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the endpoint was called");
+        assert!(lines.contains("not-a-real-value"), "{provider}: {lines}");
+    }
+}

@@ -75,11 +75,34 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<HttpReply, GatewayError>;
 }
 
+/// Whether `uri` names this machine: `localhost` or a loopback address.
+fn is_this_machine(uri: &ureq::http::Uri) -> bool {
+    uri.host().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+/// Whether a key may be sent to `url`: over `https`, or over `http` to this
+/// machine only. Over `http` anywhere else a proxy or the network reads it.
+pub(crate) fn key_may_go_to(url: &str) -> bool {
+    url.parse::<ureq::http::Uri>()
+        .is_ok_and(|uri| match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => is_this_machine(&uri),
+            _ => false,
+        })
+}
+
 /// The production transport: `ureq`, configured so 4xx/5xx replies come
 /// back as replies (with bodies) for the adapter to classify, instead of
 /// as opaque transport errors. A redirect is never followed, so the key and
 /// the request reach the endpoint only; a 3xx reply is a
-/// [`GatewayError::Provider`] error.
+/// [`GatewayError::Provider`] error. A call to this machine takes no proxy;
+/// the others follow `HTTP(S)_PROXY`.
 pub struct UreqTransport {
     agent: ureq::Agent,
 }
@@ -112,6 +135,12 @@ impl HttpTransport for UreqTransport {
         body: &Value,
     ) -> Result<HttpReply, GatewayError> {
         let mut request = self.agent.post(url);
+        if url
+            .parse::<ureq::http::Uri>()
+            .is_ok_and(|uri| is_this_machine(&uri))
+        {
+            request = request.config().proxy(None).build();
+        }
         for (name, value) in headers {
             request = request.header(name.as_str(), value.as_str());
         }
@@ -201,13 +230,17 @@ impl AnthropicProvider {
         let key = key
             .filter(|value| !value.is_empty())
             .ok_or(GatewayError::Auth)?;
+        let url = self.messages_url();
+        if !key_may_go_to(&url) {
+            return Err(GatewayError::Unsupported);
+        }
         let headers = vec![
             ("x-api-key".to_string(), key.to_string()),
             ("anthropic-version".to_string(), API_VERSION.to_string()),
             ("content-type".to_string(), "application/json".to_string()),
         ];
         self.transport
-            .post(&self.messages_url(), &headers, &request_body(req, stream)?)
+            .post(&url, &headers, &request_body(req, stream)?)
     }
 }
 

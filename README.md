@@ -58,6 +58,11 @@ cargo build --release --locked -p caig
   and nothing is sent, also for an OpenAI-compatible endpoint.
 - No redirect is followed, so the key and the request reach the endpoint
   only: a 3xx reply is kind `provider` (exit 1).
+- A key is sent over `https`, or over `http` to this machine (`localhost`, a
+  loopback address) only; otherwise nothing is sent (the command: exit 2; the
+  library: `unsupported`). A call to this machine takes no proxy; other calls
+  follow `HTTP(S)_PROXY`, so without a key a plain `http` request is readable
+  there.
 - A request can also set `stop_sequences`, `top_p`, `top_k`, `tool_choice`,
   `thinking`, `effort`, `output_schema`, `service_tier`, `inference_geo`,
   `container`, `user_id`, `cache` breakpoints, a tool's `strict` and a tool
