@@ -9,8 +9,15 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `ureq` (pure Rust, no async runtime; the `json` feature covers the
+# provider adapters landing in slices 04-05) is declared here per the
+# slice-03 brief; it stays unused until those adapters land. Cargo prints
+# an "unused dependency" notice for it meanwhile — and for `anyhow`, which
+# the base tree already carried unused — without failing clippy.
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
