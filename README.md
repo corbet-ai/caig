@@ -81,7 +81,8 @@ cargo build --release --locked -p caig
   details, is `unsupported`.
 - `GatewayError::to_error_info` gives a failure as
   [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals,
-  with the HTTP status, the retry delay and the length where there is one.
+  with the HTTP status, the retry delay and the length where there is one. A
+  streamed error of no recognised type has no status.
   `caih` still writes the kind `unsupported` as `harness_error`, until every
   reader of its journals knows it.
 - Numbers in a request and in a reply's tool arguments go through without

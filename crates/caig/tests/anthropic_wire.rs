@@ -313,7 +313,7 @@ fn auth_and_other_statuses_map_without_provider_text() {
     let err = provider
         .complete(&full_request(), Some(&test_key()))
         .expect_err("500 fails");
-    assert_eq!(err, GatewayError::Provider { status: 500 });
+    assert_eq!(err, GatewayError::Provider { status: Some(500) });
     assert_eq!(err.kind(), "provider");
 }
 

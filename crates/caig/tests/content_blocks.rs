@@ -305,3 +305,29 @@ fn a_provider_sends_no_key_over_plain_http_to_another_machine() {
     }
     assert_eq!(*posts.lock().expect("lock"), 0);
 }
+
+/// The reply was HTTP 200: a status nobody sent must not reach a journal.
+#[test]
+fn a_streamed_error_of_no_recognised_type_has_no_status() {
+    let anthropic = sse(&[json!({"type": "error", "error": {"type": "a_new_error"}})]);
+    let openai = sse(&[json!({"error": {"type": "a_new_error"}})]);
+    let providers: [Box<dyn Provider>; 2] = [
+        Box::new(answering(&anthropic)),
+        Box::new(OpenAiCompatProvider::with_transport(
+            "https://unused.invalid",
+            Duration::from_secs(5),
+            Box::new(Canned(Mutex::new(openai))),
+        )),
+    ];
+    for provider in providers {
+        let err = provider
+            .stream(&Request::default_for_test(), Some("test-key"), &mut |_| {})
+            .expect_err("an error event");
+        assert_eq!(err, GatewayError::Provider { status: None });
+        assert_eq!(err.to_error_info().http_status, None);
+        assert_eq!(
+            serde_json::to_value(&err).expect("serialize"),
+            json!({"kind": "provider"})
+        );
+    }
+}

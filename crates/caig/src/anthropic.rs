@@ -147,7 +147,9 @@ impl HttpTransport for UreqTransport {
         let response = request.send_json(body).map_err(|_| GatewayError::Network)?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
-            return Err(GatewayError::Provider { status });
+            return Err(GatewayError::Provider {
+                status: Some(status),
+            });
         }
         let headers: Vec<(String, String)> = response
             .headers()
@@ -611,7 +613,9 @@ fn map_http_error(status: u16, headers: &[(String, String)], body: &[u8]) -> Gat
         429 => GatewayError::RateLimited {
             retry_after_secs: retry_after_secs(headers),
         },
-        other => GatewayError::Provider { status: other },
+        other => GatewayError::Provider {
+            status: Some(other),
+        },
     }
 }
 
@@ -906,10 +910,10 @@ fn stream_error(value: &Value) -> GatewayError {
             retry_after_secs: None,
         },
         Some("authentication_error" | "permission_error") => GatewayError::Auth,
-        Some("not_found_error") => GatewayError::Provider { status: 404 },
-        Some("invalid_request_error") => GatewayError::Provider { status: 400 },
+        Some("not_found_error") => GatewayError::Provider { status: Some(404) },
+        Some("invalid_request_error") => GatewayError::Provider { status: Some(400) },
         // api_error and anything unrecognised: a provider failure with no
-        // usable status; the type string itself is never propagated.
-        _ => GatewayError::Provider { status: 500 },
+        // status; the type string itself is never propagated.
+        _ => GatewayError::Provider { status: None },
     }
 }

@@ -229,7 +229,7 @@ fn every_stream_event_variant_round_trips() {
             },
         },
         StreamEvent::Error {
-            error: GatewayError::Provider { status: 503 },
+            error: GatewayError::Provider { status: Some(503) },
         },
         StreamEvent::Error {
             error: GatewayError::Unparsable { len: 12 },

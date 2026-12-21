@@ -491,7 +491,9 @@ fn map_http_error(status: u16, headers: &[(String, String)], body: &[u8]) -> Gat
         429 => GatewayError::RateLimited {
             retry_after_secs: retry_after_secs(headers),
         },
-        other => GatewayError::Provider { status: other },
+        other => GatewayError::Provider {
+            status: Some(other),
+        },
     }
 }
 
@@ -743,9 +745,9 @@ fn stream_error(error: &Value) -> GatewayError {
             retry_after_secs: None,
         };
     }
-    // Anything unrecognised: a provider failure with no usable status; the
-    // provider strings themselves are never propagated.
-    GatewayError::Provider { status: 500 }
+    // Anything unrecognised: a provider failure with no status; the provider
+    // strings themselves are never propagated.
+    GatewayError::Provider { status: None }
 }
 
 /// The default timeout, exposed for the CLI's documentation.

@@ -30,9 +30,13 @@ pub enum GatewayError {
     QuotaExceeded,
     /// The call could not reach the provider (DNS, connection, TLS).
     Network,
-    /// The provider answered with a non-success status that has no more
-    /// specific kind here.
-    Provider { status: u16 },
+    /// The provider answered with a failure that has no more specific kind
+    /// here. `status` is the HTTP status, or the one a streamed error's type
+    /// stands for; it is absent where there is neither, never made up.
+    Provider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    },
     /// The provider's answer could not be turned into the expected shape;
     /// `len` is the byte length of what arrived.
     Unparsable { len: usize },
@@ -75,7 +79,7 @@ impl GatewayError {
             GatewayError::Unparsable { len } => return ErrorInfo::unparsable(*len),
         });
         match self {
-            GatewayError::Provider { status } => info.http_status = Some(*status),
+            GatewayError::Provider { status } => info.http_status = *status,
             GatewayError::RateLimited { retry_after_secs } => {
                 info.retry_after_secs = *retry_after_secs;
             }
@@ -107,7 +111,12 @@ impl fmt::Display for GatewayError {
             GatewayError::PaymentRequired => f.write_str("payment_required"),
             GatewayError::QuotaExceeded => f.write_str("quota_exceeded"),
             GatewayError::Network => f.write_str("network"),
-            GatewayError::Provider { status } => write!(f, "provider (status {status})"),
+            GatewayError::Provider {
+                status: Some(status),
+            } => {
+                write!(f, "provider (status {status})")
+            }
+            GatewayError::Provider { status: None } => f.write_str("provider"),
             GatewayError::Unparsable { len } => write!(f, "unparsable ({len} bytes)"),
             GatewayError::Unsupported => f.write_str("unsupported"),
             GatewayError::Transport => f.write_str("transport"),
@@ -132,6 +141,7 @@ mod tests {
             ErrorKind::QuotaExceeded,
             ErrorKind::NetworkError,
             ErrorKind::HarnessError,
+            ErrorKind::HarnessError,
             ErrorKind::Unparsable,
             ErrorKind::Unsupported,
             ErrorKind::NetworkError,
@@ -143,7 +153,7 @@ mod tests {
             let mut expected = ErrorInfo::new(kind);
             match err {
                 GatewayError::Unparsable { len } => expected.length = Some(*len),
-                GatewayError::Provider { status } => expected.http_status = Some(*status),
+                GatewayError::Provider { status } => expected.http_status = *status,
                 GatewayError::RateLimited { retry_after_secs } => {
                     expected.retry_after_secs = *retry_after_secs;
                 }
@@ -169,7 +179,8 @@ mod tests {
             GatewayError::PaymentRequired,
             GatewayError::QuotaExceeded,
             GatewayError::Network,
-            GatewayError::Provider { status: 503 },
+            GatewayError::Provider { status: Some(503) },
+            GatewayError::Provider { status: None },
             GatewayError::Unparsable { len: 3 },
             GatewayError::Unsupported,
             GatewayError::Transport,
@@ -188,6 +199,7 @@ mod tests {
                 "payment_required",
                 "quota_exceeded",
                 "network",
+                "provider",
                 "provider",
                 "unparsable",
                 "unsupported",

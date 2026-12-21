@@ -398,7 +398,7 @@ fn error_bodies_map_by_status_and_code_without_provider_text() {
             503,
             Vec::new(),
             format!(r#"{{"error":{{"message":"{message}","type":null,"code":null}}}}"#),
-            GatewayError::Provider { status: 503 },
+            GatewayError::Provider { status: Some(503) },
         ),
     ];
     for (status, headers, body, expected) in cases {
