@@ -40,6 +40,30 @@ cargo build --release --locked -p caig
 - Caller-chosen model id: the model comes from a `cai` offer supplied by
   the caller; this crate never picks a model itself.
 
+## Security boundary
+
+- The API key reaches only the provider HTTP header (`x-api-key`, or
+  `Authorization: Bearer …` for OpenAI-compatible endpoints). It never
+  appears in argv, stdout, stderr, or an error — including on failure,
+  where stderr carries only the structured kind. The key is named by
+  `--key-env` and read from the environment; it is never taken from the
+  request file.
+- A request file carrying a top-level `api_key`, `x-api-key`,
+  `Authorization`, or `authorization` field is refused with kind
+  `unsupported` (exit 1) before any provider is called. `--key-env`
+  naming an empty value, `PATH`, or `HOME` is a usage error (exit 2).
+- `Debug` output for `Request`, `Message`, `ContentPart`, `Response`,
+  `StreamEvent`, and `ToolDef` redacts text bodies to lengths (character
+  or byte counts). A caller who pasted a key into a message, a tool input,
+  or a tool description will not see it printed by `{:?}`.
+- Errors carry no free text: each `GatewayError` variant maps to a stable
+  kind string and at most a numeric detail (a status, a retry delay, a
+  byte length). No variant carries a provider message body.
+- No secret-shaped literal belongs on any source line. Tests that need a
+  provider-shaped key assemble it at run time from pieces on separate
+  lines, so the full string exists only in memory; a real secret never
+  belongs in this repository at all.
+
 ## Licence
 
 LGPL-3.0-only WITH LGPL-3.0-linking-exception. See `LICENSE` and

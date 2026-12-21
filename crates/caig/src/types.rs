@@ -11,6 +11,7 @@
 //! fields over time); encoding is strict on the fields emitted here.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,12 @@ use crate::error::GatewayError;
 
 /// One part of a message's content: text, an image, a tool call the model
 /// made, or the result handed back to a tool call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacted: a text body prints as its
+/// character count and image data as its byte length, because a caller may
+/// have pasted a key into either. A tool input prints as its serialized
+/// length for the same reason. Ids and names keep their normal debug form.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
     /// Plain text content.
@@ -51,6 +57,42 @@ pub enum ContentPart {
     },
 }
 
+impl fmt::Debug for ContentPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ContentPart::Text { text } => f
+                .debug_tuple("Text")
+                .field(&format_args!("<{} chars>", text.chars().count()))
+                .finish(),
+            ContentPart::Image {
+                media_type,
+                data_b64,
+            } => f
+                .debug_struct("Image")
+                .field("media_type", media_type)
+                .field("data_b64_len", &data_b64.len())
+                .finish(),
+            ContentPart::ToolUse { id, name, input } => f
+                .debug_struct("ToolUse")
+                .field("id", id)
+                .field("name", name)
+                .field(
+                    "input_len",
+                    &serde_json::to_string(input).map_or(0, |s| s.len()),
+                )
+                .finish(),
+            ContentPart::ToolResult {
+                tool_use_id,
+                content,
+            } => f
+                .debug_struct("ToolResult")
+                .field("tool_use_id", tool_use_id)
+                .field("content", content)
+                .finish(),
+        }
+    }
+}
+
 /// The role of one message in a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +108,9 @@ pub enum Role {
 }
 
 /// One message in a request: a role plus its content parts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacted (see [`ContentPart`]).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     /// Who produced this message.
     pub role: Role,
@@ -74,8 +118,17 @@ pub struct Message {
     pub content: Vec<ContentPart>,
 }
 
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("role", &self.role)
+            .field("content", &self.content)
+            .finish()
+    }
+}
+
 /// A tool the model may call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDef {
     /// The tool's name.
     pub name: String,
@@ -83,6 +136,19 @@ pub struct ToolDef {
     pub description: String,
     /// The JSON schema of the tool's input.
     pub input_schema: serde_json::Value,
+}
+
+impl fmt::Debug for ToolDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolDef")
+            .field("name", &self.name)
+            .field("description_len", &self.description.len())
+            .field(
+                "input_schema_len",
+                &serde_json::to_string(&self.input_schema).map_or(0, |s| s.len()),
+            )
+            .finish()
+    }
 }
 
 /// `true` when a `stream` flag is unset, so it is omitted from the wire
@@ -93,7 +159,10 @@ fn is_unset(flag: &bool) -> bool {
 
 /// A gateway request. The model id is chosen by the caller from a `cai`
 /// offer and is never selected here.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacted: the system instruction and every
+/// message body print as lengths, never text (see [`ContentPart`]).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// The model to call, chosen by the caller from a `cai` offer — never
     /// selected by this crate.
@@ -119,6 +188,21 @@ pub struct Request {
     /// matched); never secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("model", &self.model)
+            .field("system_len", &self.system.as_ref().map(String::len))
+            .field("messages", &self.messages)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("tools", &self.tools)
+            .field("stream", &self.stream)
+            .field("metadata", &self.metadata)
+            .finish()
+    }
 }
 
 impl Request {
@@ -158,7 +242,10 @@ pub struct Usage {
 }
 
 /// A gateway response.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacted: the response text and every content
+/// part body print as lengths, never text (see [`ContentPart`]).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     /// The response text.
     pub text: String,
@@ -178,9 +265,25 @@ pub struct Response {
     pub request_id: Option<String>,
 }
 
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("text_len", &self.text.len())
+            .field("content", &self.content)
+            .field("stop_reason", &self.stop_reason)
+            .field("usage", &self.usage)
+            .field("model_reported", &self.model_reported)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
 /// One event from a streamed response. `ThinkingDelta` is typed here but
 /// dropped by callers unless they opt in to seeing it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacted: text, thinking and tool-input
+/// chunks print as lengths, never text.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     /// A chunk of response text.
@@ -223,4 +326,37 @@ pub enum StreamEvent {
         /// The structured error.
         error: GatewayError,
     },
+}
+
+impl fmt::Debug for StreamEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StreamEvent::TextDelta { text } => f
+                .debug_struct("TextDelta")
+                .field("text_len", &text.len())
+                .finish(),
+            StreamEvent::ThinkingDelta { text } => f
+                .debug_struct("ThinkingDelta")
+                .field("text_len", &text.len())
+                .finish(),
+            StreamEvent::ToolUseStart { id, name } => f
+                .debug_struct("ToolUseStart")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            StreamEvent::ToolInputDelta { id, partial_json } => f
+                .debug_struct("ToolInputDelta")
+                .field("id", id)
+                .field("partial_json_len", &partial_json.len())
+                .finish(),
+            StreamEvent::UsageUpdate { usage } => {
+                f.debug_struct("UsageUpdate").field("usage", usage).finish()
+            }
+            StreamEvent::Done { stop_reason } => f
+                .debug_struct("Done")
+                .field("stop_reason", stop_reason)
+                .finish(),
+            StreamEvent::Error { error } => f.debug_struct("Error").field("error", error).finish(),
+        }
+    }
 }

@@ -151,9 +151,16 @@ enum Exit {
 }
 
 fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
-    let mut req = read_request(args.request.as_deref()).map_err(|_| Exit::Usage)?;
+    let request_text = read_request_text(args.request.as_deref()).map_err(|_| Exit::Usage)?;
+    // Keys enter only via `--key-env`: a request carrying a key-shaped field
+    // is refused before any provider is built or called.
+    reject_key_fields(&request_text).map_err(Exit::Gateway)?;
+    let mut req: Request = serde_json::from_str(&request_text).map_err(|_| Exit::Usage)?;
     if streaming {
         req.stream = true;
+    }
+    if let Some(name) = args.key_env.as_deref() {
+        check_key_env_name(name)?;
     }
 
     let timeout = std::time::Duration::from_secs(args.timeout_secs);
@@ -233,17 +240,46 @@ fn write_line<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> io::Resu
     out.flush()
 }
 
-/// Read and parse the `Request` JSON from `path`, or from stdin when `None`.
-fn read_request(path: Option<&std::path::Path>) -> Result<Request, Box<dyn std::error::Error>> {
-    let text = match path {
-        Some(path) => std::fs::read_to_string(path)?,
+/// Read the `Request` JSON text from `path`, or from stdin when `None`.
+fn read_request_text(path: Option<&std::path::Path>) -> Result<String, Box<dyn std::error::Error>> {
+    match path {
+        Some(path) => Ok(std::fs::read_to_string(path)?),
         None => {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf)?;
-            buf
+            Ok(buf)
         }
+    }
+}
+
+/// The top-level request fields that would smuggle a key in: keys enter only
+/// via `--key-env`. Matched case-sensitively on the exact names, as the
+/// brief states.
+const KEY_SHAPED_FIELDS: [&str; 4] = ["api_key", "x-api-key", "Authorization", "authorization"];
+
+/// Refuse a request whose top-level object carries a key-shaped field, with
+/// [`GatewayError::Unsupported`]. Text that is not a JSON object is left for
+/// the `Request` parse to reject as a usage error.
+fn reject_key_fields(text: &str) -> Result<(), GatewayError> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Ok(());
     };
-    Ok(serde_json::from_str(&text)?)
+    if map
+        .keys()
+        .any(|name| KEY_SHAPED_FIELDS.contains(&name.as_str()))
+    {
+        return Err(GatewayError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Refuse a `--key-env` name that is empty or shadows what a process needs to
+/// run (`PATH`, `HOME`), as a usage error.
+fn check_key_env_name(name: &str) -> Result<(), Exit> {
+    if name.is_empty() || name == "PATH" || name == "HOME" {
+        return Err(Exit::Usage);
+    }
+    Ok(())
 }
 
 /// The offline reply: the fixture file when given, else the built-in text.

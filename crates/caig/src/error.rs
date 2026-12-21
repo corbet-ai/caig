@@ -88,3 +88,67 @@ impl fmt::Display for GatewayError {
 }
 
 impl Error for GatewayError {}
+
+#[cfg(test)]
+mod tests {
+    use super::GatewayError;
+
+    /// Every variant, so the kind mapping is covered exhaustively: a new
+    /// variant fails to compile here until it is listed.
+    fn every_variant() -> Vec<GatewayError> {
+        vec![
+            GatewayError::Auth,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(7),
+            },
+            GatewayError::RateLimited {
+                retry_after_secs: None,
+            },
+            GatewayError::PaymentRequired,
+            GatewayError::QuotaExceeded,
+            GatewayError::Network,
+            GatewayError::Provider { status: 503 },
+            GatewayError::Unparsable { len: 3 },
+            GatewayError::Unsupported,
+            GatewayError::Transport,
+        ]
+    }
+
+    #[test]
+    fn kind_is_stable_for_every_variant() {
+        let kinds: Vec<&str> = every_variant().iter().map(GatewayError::kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "auth",
+                "rate_limit",
+                "rate_limit",
+                "payment_required",
+                "quota_exceeded",
+                "network",
+                "provider",
+                "unparsable",
+                "unsupported",
+                "transport",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_variant_renders_free_text() {
+        // Display carries the kind (and at most counters), never a body: every
+        // variant's rendering is one of the fixed kind strings or a kind plus
+        // a numeric detail.
+        for err in every_variant() {
+            let shown = err.to_string();
+            assert!(
+                shown.starts_with(err.kind()) || shown.starts_with("rate_limit"),
+                "{shown:?} should start with its kind"
+            );
+            assert!(
+                shown.is_ascii(),
+                "{shown:?} should be ASCII provider-free text"
+            );
+        }
+    }
+}
