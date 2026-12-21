@@ -129,7 +129,7 @@ fn full_request() -> Request {
 
 #[test]
 fn request_body_shape_max_tokens_default_system_image_tools_stream() {
-    let body = request_body(&full_request(), true);
+    let body = request_body(&full_request(), true).expect("body");
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["max_tokens"], 4096, "max_tokens defaults when omitted");
     assert_eq!(body["system"], "be brief", "system extracted to top level");
@@ -176,7 +176,7 @@ fn request_body_keeps_explicit_max_tokens_and_omits_empty_tools() {
             text: "second system note".to_string(),
         }],
     });
-    let body = request_body(&req, false);
+    let body = request_body(&req, false).expect("body");
     assert_eq!(body["max_tokens"], 128);
     assert_eq!(body["stream"], false);
     assert!(body.get("tools").is_none(), "empty tools omitted");
@@ -457,4 +457,25 @@ fn default_endpoint_is_the_public_host() {
     let provider = AnthropicProvider::default();
     assert_eq!(provider.endpoint, DEFAULT_ENDPOINT);
     assert_eq!(provider.timeout, Duration::from_secs(600));
+}
+
+#[test]
+fn an_image_in_a_system_message_is_refused_not_dropped() {
+    let mut req = Request::default_for_test();
+    req.messages.insert(
+        0,
+        Message {
+            role: Role::System,
+            content: vec![ContentPart::Image {
+                media_type: "image/png".to_string(),
+                data_b64: "iVBORw==".to_string(),
+            }],
+        },
+    );
+    let (provider, seen) = provider_with(200, Vec::new(), "{}");
+
+    let outcome = provider.complete(&req, Some(&test_key()));
+
+    assert_eq!(outcome.map(|_| ()), Err(GatewayError::Unsupported));
+    assert!(seen.lock().expect("mock lock").calls.is_empty());
 }

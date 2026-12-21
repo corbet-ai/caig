@@ -204,7 +204,7 @@ impl AnthropicProvider {
             ("content-type".to_string(), "application/json".to_string()),
         ];
         self.transport
-            .post(&self.messages_url(), &headers, &request_body(req, stream))
+            .post(&self.messages_url(), &headers, &request_body(req, stream)?)
     }
 }
 
@@ -246,12 +246,13 @@ impl Provider for AnthropicProvider {
 ///
 /// - `max_tokens` defaults to 4096 when the caller omitted it.
 /// - System material (the `system` field plus any `role: system`
-///   messages, text parts only) is extracted to the top-level `system`
-///   field, joined with blank lines; the API takes no system role.
+///   messages) is extracted to the top-level `system` field, joined with
+///   blank lines; the API takes no system role. A system message holding
+///   anything but text is refused with [`GatewayError::Unsupported`].
 /// - A `role: tool` message becomes a `user` message holding its
 ///   `tool_result` blocks, the shape the API expects.
 /// - `tools` is omitted when empty; `stream` is always stated.
-pub fn request_body(req: &Request, stream: bool) -> Value {
+pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> {
     let mut system_parts: Vec<String> = Vec::new();
     if let Some(system) = &req.system
         && !system.is_empty()
@@ -263,9 +264,10 @@ pub fn request_body(req: &Request, stream: bool) -> Value {
         match message.role {
             Role::System => {
                 for part in &message.content {
-                    if let ContentPart::Text { text } = part
-                        && !text.is_empty()
-                    {
+                    let ContentPart::Text { text } = part else {
+                        return Err(GatewayError::Unsupported);
+                    };
+                    if !text.is_empty() {
                         system_parts.push(text.clone());
                     }
                 }
@@ -313,7 +315,7 @@ pub fn request_body(req: &Request, stream: bool) -> Value {
         body.insert("tools".to_string(), Value::Array(tools));
     }
     body.insert("stream".to_string(), json!(stream));
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 /// One content part on the wire.
