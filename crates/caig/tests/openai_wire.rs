@@ -128,7 +128,7 @@ fn full_request() -> Request {
 #[test]
 fn request_body_plain_text_is_a_string() {
     let req = Request::default_for_test();
-    let body = request_body(&req, false);
+    let body = request_body(&req, false).expect("body");
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][0]["content"], "hello");
     assert_eq!(body["stream"], false);
@@ -136,7 +136,7 @@ fn request_body_plain_text_is_a_string() {
 
 #[test]
 fn request_body_image_part_switches_to_parts_array_with_data_url() {
-    let body = request_body(&full_request(), false);
+    let body = request_body(&full_request(), false).expect("body");
     // Index 0 is the leading system message.
     let content = body["messages"][1]["content"]
         .as_array()
@@ -152,7 +152,7 @@ fn request_body_image_part_switches_to_parts_array_with_data_url() {
 
 #[test]
 fn request_body_maps_tools_and_tool_messages() {
-    let body = request_body(&full_request(), false);
+    let body = request_body(&full_request(), false).expect("body");
     let tools = body["tools"].as_array().expect("tools array");
     assert_eq!(tools[0]["type"], "function");
     assert_eq!(tools[0]["function"]["name"], "lookup");
@@ -180,8 +180,13 @@ fn request_body_maps_tools_and_tool_messages() {
 #[test]
 fn request_body_stream_options_only_when_streaming() {
     let req = Request::default_for_test();
-    assert!(request_body(&req, false).get("stream_options").is_none());
-    let body = request_body(&req, true);
+    assert!(
+        request_body(&req, false)
+            .expect("body")
+            .get("stream_options")
+            .is_none()
+    );
+    let body = request_body(&req, true).expect("body");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
@@ -189,9 +194,14 @@ fn request_body_stream_options_only_when_streaming() {
 #[test]
 fn request_body_omits_max_tokens_when_unset_and_keeps_it_when_set() {
     let mut req = Request::default_for_test();
-    assert!(request_body(&req, false).get("max_tokens").is_none());
+    assert!(
+        request_body(&req, false)
+            .expect("body")
+            .get("max_tokens")
+            .is_none()
+    );
     req.max_tokens = Some(128);
-    assert_eq!(request_body(&req, false)["max_tokens"], 128);
+    assert_eq!(request_body(&req, false).expect("body")["max_tokens"], 128);
 }
 
 const STRING_BODY: &str = r#"{"id":"chatcmpl-1","model":"local-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}"#;
@@ -433,4 +443,116 @@ fn malformed_success_body_is_unparsable_with_length_only() {
     let err = map_complete_response(200, &[], b"not json at all").expect_err("malformed");
     assert_eq!(err, GatewayError::Unparsable { len: 15 });
     assert_eq!(err.kind(), "unparsable");
+}
+
+fn text(value: &str) -> ContentPart {
+    ContentPart::Text {
+        text: value.to_string(),
+    }
+}
+
+fn image() -> ContentPart {
+    ContentPart::Image {
+        media_type: "image/png".to_string(),
+        data_b64: "iVBORw==".to_string(),
+    }
+}
+
+fn tool_use() -> ContentPart {
+    ContentPart::ToolUse {
+        id: "call-2".to_string(),
+        name: "lookup".to_string(),
+        input: serde_json::json!({}),
+    }
+}
+
+fn tool_result(content: Vec<ContentPart>) -> ContentPart {
+    ContentPart::ToolResult {
+        tool_use_id: "call-1".to_string(),
+        content,
+    }
+}
+
+/// Send one message through the provider: what went on the wire as
+/// `messages`, or the refusal, which must have sent nothing.
+fn wire_messages(role: Role, content: Vec<ContentPart>) -> Result<serde_json::Value, GatewayError> {
+    let mut req = Request::default_for_test();
+    req.messages = vec![Message { role, content }];
+    let (provider, seen) = provider_with(200, Vec::new(), STRING_BODY);
+    let outcome = provider.complete(&req, None);
+    let seen = seen.lock().expect("mock lock");
+    match outcome {
+        Ok(_) => Ok(seen.calls[0].2["messages"].clone()),
+        Err(err) => {
+            assert!(seen.calls.is_empty(), "a refused request was sent");
+            Err(err)
+        }
+    }
+}
+
+#[test]
+fn a_tool_result_in_a_user_message_is_carried() {
+    let found = tool_result(vec![text("found")]);
+    let answered = serde_json::json!(
+        {"role": "tool", "tool_call_id": "call-1", "content": "found"}
+    );
+
+    let messages = wire_messages(Role::User, vec![found.clone()]).expect("results only");
+    assert_eq!(messages, serde_json::json!([answered]));
+
+    let messages =
+        wire_messages(Role::User, vec![found, text("and now?")]).expect("results then text");
+    assert_eq!(
+        messages,
+        serde_json::json!([answered, {"role": "user", "content": "and now?"}])
+    );
+}
+
+#[test]
+fn several_text_parts_stay_apart() {
+    let two = || vec![text("first"), text("second")];
+    let parts = serde_json::json!([
+        {"type": "text", "text": "first"},
+        {"type": "text", "text": "second"}
+    ]);
+    for role in [Role::User, Role::Assistant] {
+        let messages = wire_messages(role, two()).expect("text parts");
+        assert_eq!(messages[0]["content"], parts, "{role:?}");
+    }
+    let messages = wire_messages(Role::Tool, vec![tool_result(two())]).expect("result parts");
+    assert_eq!(messages[0]["content"], parts);
+}
+
+#[test]
+fn an_image_in_a_tool_result_is_refused() {
+    for role in [Role::Tool, Role::User] {
+        let result = tool_result(vec![text("see"), image()]);
+        assert_eq!(
+            wire_messages(role, vec![result]),
+            Err(GatewayError::Unsupported),
+            "{role:?}"
+        );
+    }
+}
+
+#[test]
+fn a_part_the_wire_cannot_carry_is_refused_not_dropped() {
+    let cases = [
+        (Role::User, vec![tool_use()]),
+        // A `tool` message cannot follow the turn's other parts.
+        (Role::User, vec![text("first"), tool_result(vec![])]),
+        (Role::Assistant, vec![image()]),
+        (Role::Assistant, vec![tool_result(vec![])]),
+        (Role::Tool, vec![text("loose")]),
+        (Role::Tool, vec![tool_result(vec![tool_use()])]),
+        (Role::System, vec![image()]),
+    ];
+    for (role, content) in cases {
+        let shown = format!("{role:?} {content:?}");
+        assert_eq!(
+            wire_messages(role, content),
+            Err(GatewayError::Unsupported),
+            "{shown}"
+        );
+    }
 }

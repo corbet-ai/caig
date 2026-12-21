@@ -58,6 +58,10 @@ cargo build --release --locked -p caig
   and nothing is sent, also for an OpenAI-compatible endpoint.
 - No redirect is followed, so the key and the request reach the endpoint
   only: a 3xx reply is kind `provider` (exit 1).
+- An OpenAI-compatible request is sent whole or not at all: a part the Chat
+  Completions API cannot hold (an image in a tool result or an assistant
+  message, a tool call in a user message, a tool result after other parts of
+  its turn) is refused with kind `unsupported` before the provider is called.
 - A request file carrying a top-level `api_key`, `x-api-key`,
   `Authorization`, or `authorization` field is refused with kind
   `unsupported` (exit 1) before any provider is called. `--key-env`

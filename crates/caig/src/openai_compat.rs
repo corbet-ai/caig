@@ -121,7 +121,7 @@ impl OpenAiCompatProvider {
         self.transport.post(
             &self.completions_url(),
             &headers,
-            &request_body(req, stream),
+            &request_body(req, stream)?,
         )
     }
 }
@@ -167,18 +167,25 @@ impl Provider for OpenAiCompatProvider {
 /// Build the Chat Completions request body for `req`. Pure and
 /// unit-tested.
 ///
-/// - System material (the `system` field plus `role: system` messages,
-///   text parts only) becomes one leading `system` message, joined with
-///   blank lines.
-/// - A message whose parts are all text carries a plain string `content`;
-///   any image part switches it to the parts array, with the image as a
-///   `data:` URL.
-/// - Assistant tool calls become `tool_calls`; tool results become `tool`
-///   messages keyed by `tool_call_id`.
+/// Every part of the request is either carried or the request is refused
+/// with [`GatewayError::Unsupported`]; none is left out.
+///
+/// - System material (the `system` field plus `role: system` messages)
+///   becomes one leading `system` message, joined with blank lines. A system
+///   message holding anything but text is refused.
+/// - Text is a plain string `content` when it is one part; several parts stay
+///   separate entries of the parts array. An image switches a user message to
+///   the parts array, as a `data:` URL.
+/// - Assistant tool calls become `tool_calls`. An image or a tool result in
+///   an assistant message is refused.
+/// - Tool results become `tool` messages keyed by `tool_call_id`, from a
+///   `tool` message or from the start of a user message. A `tool` message
+///   takes text only, so an image in a result is refused, as is a result that
+///   follows other parts of its turn.
 /// - `max_tokens` is sent only when the caller set one (optional on this
 ///   API); `tools` only when offered; `stream_options` only when
 ///   streaming.
-pub fn request_body(req: &Request, stream: bool) -> Value {
+pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> {
     let mut system_parts: Vec<String> = Vec::new();
     if let Some(system) = &req.system
         && !system.is_empty()
@@ -189,20 +196,21 @@ pub fn request_body(req: &Request, stream: bool) -> Value {
     for message in &req.messages {
         match message.role {
             crate::types::Role::System => {
+                let texts = texts_of(&message.content).ok_or(GatewayError::Unsupported)?;
+                system_parts.extend(
+                    texts
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            crate::types::Role::User => messages.extend(user_messages(message)?),
+            crate::types::Role::Assistant => messages.push(assistant_message(message)?),
+            crate::types::Role::Tool => {
                 for part in &message.content {
-                    if let ContentPart::Text { text } = part
-                        && !text.is_empty()
-                    {
-                        system_parts.push(text.clone());
-                    }
+                    messages.push(tool_message(part)?);
                 }
             }
-            crate::types::Role::User => messages.push(json!({
-                "role": "user",
-                "content": content_value(&message.content),
-            })),
-            crate::types::Role::Assistant => messages.push(assistant_message(message)),
-            crate::types::Role::Tool => messages.extend(tool_messages(message)),
         }
     }
     if !system_parts.is_empty() {
@@ -245,95 +253,124 @@ pub fn request_body(req: &Request, stream: bool) -> Value {
             json!({ "include_usage": true }),
         );
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
-/// The text of a part list, concatenated in order.
-fn text_of(parts: &[ContentPart]) -> String {
+/// The texts of a part list, when every part is text.
+fn texts_of(parts: &[ContentPart]) -> Option<Vec<&str>> {
     parts
         .iter()
-        .filter_map(|part| match part {
+        .map(|part| match part {
             ContentPart::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect()
 }
 
-/// One message's content on the wire: the plain string when every part is
-/// text, else the parts array (`text` and `image_url` entries). Parts the
-/// content array cannot carry (tool calls and results) travel in their
-/// own message fields.
-fn content_value(parts: &[ContentPart]) -> Value {
-    let has_non_text = parts
-        .iter()
-        .any(|part| !matches!(part, ContentPart::Text { .. }));
-    if !has_non_text {
-        return json!(text_of(parts));
+/// `content` for text parts: none is the empty string, one is that string,
+/// several stay separate entries.
+fn text_value(texts: &[&str]) -> Value {
+    match texts {
+        [] => json!(""),
+        [text] => json!(text),
+        _ => texts
+            .iter()
+            .map(|text| json!({ "type": "text", "text": text }))
+            .collect(),
     }
-    let rendered: Vec<Value> = parts
+}
+
+/// One user turn: its leading tool results as `tool` messages, which this
+/// API wants directly after the calls, then the other parts as the `user`
+/// message.
+fn user_messages(message: &Message) -> Result<Vec<Value>, GatewayError> {
+    let results = message
+        .content
         .iter()
-        .filter_map(|part| match part {
-            ContentPart::Text { text } => Some(json!({ "type": "text", "text": text })),
+        .take_while(|part| matches!(part, ContentPart::ToolResult { .. }))
+        .count();
+    let (results, rest) = message.content.split_at(results);
+    let mut values = results
+        .iter()
+        .map(tool_message)
+        .collect::<Result<Vec<_>, _>>()?;
+    if results.is_empty() || !rest.is_empty() {
+        values.push(json!({ "role": "user", "content": content_value(rest)? }));
+    }
+    Ok(values)
+}
+
+/// A user message's `content`: text as [`text_value`], with an image the
+/// parts array (`text` and `image_url` entries). Anything else is refused.
+fn content_value(parts: &[ContentPart]) -> Result<Value, GatewayError> {
+    if let Some(texts) = texts_of(parts) {
+        return Ok(text_value(&texts));
+    }
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text { text } => Ok(json!({ "type": "text", "text": text })),
             ContentPart::Image {
                 media_type,
                 data_b64,
-            } => Some(json!({
+            } => Ok(json!({
                 "type": "image_url",
                 "image_url": { "url": format!("data:{media_type};base64,{data_b64}") },
             })),
-            _ => None,
+            ContentPart::ToolUse { .. } | ContentPart::ToolResult { .. } => {
+                Err(GatewayError::Unsupported)
+            }
         })
-        .collect();
-    Value::Array(rendered)
+        .collect()
 }
 
 /// One assistant message: its text as `content` (null when it only calls
 /// tools) plus any `tool_calls`.
-fn assistant_message(message: &Message) -> Value {
-    let text = text_of(&message.content);
-    let tool_calls: Vec<Value> = message
-        .content
-        .iter()
-        .filter_map(|part| match part {
-            ContentPart::ToolUse { id, name, input } => Some(json!({
+fn assistant_message(message: &Message) -> Result<Value, GatewayError> {
+    let mut texts: Vec<&str> = Vec::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    for part in &message.content {
+        match part {
+            ContentPart::Text { text } => texts.push(text),
+            ContentPart::ToolUse { id, name, input } => tool_calls.push(json!({
                 "id": id,
                 "type": "function",
                 "function": { "name": name, "arguments": input.to_string() },
             })),
-            _ => None,
-        })
-        .collect();
+            ContentPart::Image { .. } | ContentPart::ToolResult { .. } => {
+                return Err(GatewayError::Unsupported);
+            }
+        }
+    }
     let mut value = Map::new();
     value.insert("role".to_string(), json!("assistant"));
-    if text.is_empty() && !tool_calls.is_empty() {
+    if !tool_calls.is_empty() && texts.iter().all(|text| text.is_empty()) {
         value.insert("content".to_string(), Value::Null);
     } else {
-        value.insert("content".to_string(), json!(text));
+        value.insert("content".to_string(), text_value(&texts));
     }
     if !tool_calls.is_empty() {
         value.insert("tool_calls".to_string(), Value::Array(tool_calls));
     }
-    Value::Object(value)
+    Ok(Value::Object(value))
 }
 
-/// The `tool` messages answering a tool-result message: one per result,
-/// keyed by the call id it answers.
-fn tool_messages(message: &Message) -> Vec<Value> {
-    message
-        .content
-        .iter()
-        .filter_map(|part| match part {
-            ContentPart::ToolResult {
-                tool_use_id,
-                content,
-            } => Some(json!({
-                "role": "tool",
-                "tool_call_id": tool_use_id,
-                "content": text_of(content),
-            })),
-            _ => None,
-        })
-        .collect()
+/// The `tool` message for one tool result, keyed by the call id it answers.
+/// Any other part, and a result holding more than text, is refused.
+fn tool_message(part: &ContentPart) -> Result<Value, GatewayError> {
+    let ContentPart::ToolResult {
+        tool_use_id,
+        content,
+    } = part
+    else {
+        return Err(GatewayError::Unsupported);
+    };
+    let texts = texts_of(content).ok_or(GatewayError::Unsupported)?;
+    Ok(json!({
+        "role": "tool",
+        "tool_call_id": tool_use_id,
+        "content": text_value(&texts),
+    }))
 }
 
 /// Provider usage on the wire (`prompt_tokens`, `completion_tokens`,
@@ -663,11 +700,11 @@ mod tests {
     #[test]
     fn max_tokens_is_optional_and_stream_options_only_when_streaming() {
         let req = Request::default_for_test();
-        let body = request_body(&req, false);
+        let body = request_body(&req, false).expect("body");
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("stream_options").is_none());
         assert_eq!(body["messages"][0]["content"], "hello");
-        let body = request_body(&req, true);
+        let body = request_body(&req, true).expect("body");
         assert_eq!(body["stream_options"]["include_usage"], true);
     }
 
@@ -684,7 +721,7 @@ mod tests {
                 }],
             },
         );
-        let body = request_body(&req, false);
+        let body = request_body(&req, false).expect("body");
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "be brief\n\nsecond");
         assert_eq!(body["messages"].as_array().expect("messages").len(), 2);
