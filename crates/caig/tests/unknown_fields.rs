@@ -132,8 +132,9 @@ fn every_content_part_is_in_the_full_request() {
     assert_eq!(seen, [true; 9]);
 }
 
-#[test]
-fn the_command_names_the_field_and_answers_nothing() {
+/// The command's stderr for `request`, which must be a usage error with no
+/// answer.
+fn refused(request: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_caig"))
         .arg("complete")
         .stdin(Stdio::piped())
@@ -141,7 +142,6 @@ fn the_command_names_the_field_and_answers_nothing() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    let request = r#"{"model":"m","messages":[],"inference_goe":"a value not to echo"}"#;
     child
         .stdin
         .take()
@@ -151,8 +151,29 @@ fn the_command_names_the_field_and_answers_nothing() {
     let out = child.wait_with_output().expect("wait");
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "caig: unknown request field `inference_goe`\n"
-    );
+    String::from_utf8(out.stderr).expect("utf-8")
+}
+
+#[test]
+fn the_command_names_the_field_and_answers_nothing() {
+    for request in [
+        r#"{"model":"m","messages":[],"inference_goe":"a value not to echo"}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":[
+            {"type":"text","text":"t","inference_goe":"a value not to echo"}]}]}"#,
+    ] {
+        assert_eq!(
+            refused(request),
+            "caig: unknown request field \"inference_goe\"\n"
+        );
+    }
+}
+
+#[test]
+fn a_field_name_is_shown_escaped_and_cut() {
+    let name = format!("\u{1b}[31m\nred{}", "x".repeat(500));
+    let request = json!({"model": "m", "messages": [], name: 1}).to_string();
+    let shown = refused(&request);
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    assert!(shown.len() < 120, "{shown:?}");
 }

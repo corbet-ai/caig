@@ -2,10 +2,11 @@
 //! refuses, and that thinking comes back byte for byte.
 
 use std::io::{Cursor, Read};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caig::anthropic::{self, AnthropicProvider, HttpReply, HttpTransport};
+use caig::openai_compat::OpenAiCompatProvider;
 use caig::{ContentPart, GatewayError, Provider, Request, StreamEvent, openai_compat};
 use serde_json::{Value, json};
 
@@ -256,4 +257,51 @@ fn debug_shows_lengths_only() {
     for secret in ["second", SIGNATURE, "Ey4+", "example.com", "JVBER", "a.pdf"] {
         assert!(!shown.contains(secret), "{secret} in {shown}");
     }
+}
+
+/// Counts the posts it is asked to make, and makes none.
+struct Counting(Arc<Mutex<usize>>);
+
+impl HttpTransport for Counting {
+    fn post(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _body: &Value,
+    ) -> Result<HttpReply, GatewayError> {
+        *self.0.lock().expect("lock") += 1;
+        Err(GatewayError::Network)
+    }
+}
+
+/// The library refuses by itself, not only the command before it.
+#[test]
+fn a_provider_sends_no_key_over_plain_http_to_another_machine() {
+    let posts = Arc::new(Mutex::new(0));
+    let endpoint = "http://provider.invalid";
+    let wait = Duration::from_secs(5);
+    let providers: [Box<dyn Provider>; 2] = [
+        Box::new(AnthropicProvider::with_transport(
+            endpoint,
+            wait,
+            Box::new(Counting(posts.clone())),
+        )),
+        Box::new(OpenAiCompatProvider::with_transport(
+            endpoint,
+            wait,
+            Box::new(Counting(posts.clone())),
+        )),
+    ];
+    let req = Request::default_for_test();
+    for provider in providers {
+        assert_eq!(
+            provider.complete(&req, Some("test-key")),
+            Err(GatewayError::Unsupported)
+        );
+        assert_eq!(
+            provider.stream(&req, Some("test-key"), &mut |_| {}),
+            Err(GatewayError::Unsupported)
+        );
+    }
+    assert_eq!(*posts.lock().expect("lock"), 0);
 }

@@ -181,14 +181,16 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     reject_key_fields(&request_text).map_err(Exit::Gateway)?;
     let mut req: Request = serde_json::from_str(&request_text).map_err(|err| {
         // Only the name of an unknown field is shown: the other messages of
-        // the parser can quote a value of the request.
+        // the parser can quote a value of the request. The name is the
+        // caller's text, so it is quoted and cut.
         let err = err.to_string();
         if let Some(name) = err
             .strip_prefix("unknown field `")
             .and_then(|rest| rest.split_once('`'))
             .map(|(name, _)| name)
         {
-            let _ = writeln!(io::stderr(), "caig: unknown request field `{name}`");
+            let shown: String = name.chars().take(SHOWN_NAME_MAX).collect();
+            let _ = writeln!(io::stderr(), "caig: unknown request field {shown:?}");
         }
         Exit::Usage
     })?;
@@ -300,6 +302,9 @@ fn read_request_text(path: Option<&std::path::Path>) -> Result<String, Box<dyn s
         }
     }
 }
+
+/// The most characters of an unknown field's name that are shown.
+const SHOWN_NAME_MAX: usize = 64;
 
 /// The top-level request fields that would smuggle a key in: keys enter only
 /// via `--key-env`. Matched case-sensitively on the exact names, as the
