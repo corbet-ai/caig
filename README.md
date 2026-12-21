@@ -53,7 +53,11 @@ cargo build --release --locked -p caig
   `--key-env`: the key's `env` holder gives the name, and the value is still
   read from the environment only. An unknown id, an invalid registry, a key
   held elsewhere (`sops_path`, `file`) or one that is not an API key or OAuth
-  token is a usage error (exit 2) that names no value of the registry.
+  token is a usage error (exit 2) that names no value of the registry. A
+  named variable that is unset, empty or not UTF-8 is kind `auth` (exit 1)
+  and nothing is sent, also for an OpenAI-compatible endpoint.
+- No redirect is followed, so the key and the request reach the endpoint
+  only: a 3xx reply is kind `provider` (exit 1).
 - A request file carrying a top-level `api_key`, `x-api-key`,
   `Authorization`, or `authorization` field is refused with kind
   `unsupported` (exit 1) before any provider is called. `--key-env`

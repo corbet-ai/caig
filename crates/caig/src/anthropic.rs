@@ -74,7 +74,9 @@ pub trait HttpTransport: Send + Sync {
 
 /// The production transport: `ureq`, configured so 4xx/5xx replies come
 /// back as replies (with bodies) for the adapter to classify, instead of
-/// as opaque transport errors.
+/// as opaque transport errors. A redirect is never followed, so the key and
+/// the request reach the endpoint only; a 3xx reply is a
+/// [`GatewayError::Provider`] error.
 pub struct UreqTransport {
     agent: ureq::Agent,
 }
@@ -84,6 +86,7 @@ impl UreqTransport {
     pub fn new(timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_global(Some(timeout))
             .build();
         Self {
@@ -111,6 +114,9 @@ impl HttpTransport for UreqTransport {
         }
         let response = request.send_json(body).map_err(|_| GatewayError::Network)?;
         let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(GatewayError::Provider { status });
+        }
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()

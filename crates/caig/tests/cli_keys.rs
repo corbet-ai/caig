@@ -1,8 +1,11 @@
 //! `--key-id`/`--keys`: the key's environment variable is looked up in a
-//! `caik` registry, and its value reaches the provider's header only.
+//! `caik` registry, and its value reaches the header of the endpoint only:
+//! no redirect is followed, and a named key that is absent stops the call.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -42,6 +45,14 @@ fn registry(dir: &TempDir, text: &str) -> PathBuf {
 }
 
 fn caig(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let envs: Vec<_> = envs
+        .iter()
+        .map(|(name, value)| (*name, OsStr::new(value)))
+        .collect();
+    caig_os(args, &envs)
+}
+
+fn caig_os(args: &[&str], envs: &[(&str, &OsStr)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_caig"))
         .args(args)
         .env_clear()
@@ -62,6 +73,11 @@ fn caig(args: &[&str], envs: &[(&str, &str)]) -> Output {
 
 /// A provider that records one request head and refuses the credential.
 fn refusing_provider() -> (String, Receiver<String>) {
+    replying_provider("HTTP/1.1 401 Unauthorized".to_string())
+}
+
+/// A provider that records one request head and answers with `status_and_headers`.
+fn replying_provider(status_and_headers: String) -> (String, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let (sent, head) = mpsc::channel();
@@ -85,12 +101,9 @@ fn refusing_provider() -> (String, Receiver<String>) {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).expect("read body");
         sent.send(lines).expect("report");
-        reader
-            .get_mut()
-            .write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .expect("reply");
+        let reply =
+            format!("{status_and_headers}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        reader.get_mut().write_all(reply.as_bytes()).expect("reply");
     });
     (url, head)
 }
@@ -199,4 +212,106 @@ fn key_id_needs_keys_and_excludes_key_env() {
     // A key that resolves changes nothing offline: no secret is read.
     let out = caig(&["complete", "--key-id", "local-main", "--keys", keys], &[]);
     assert!(out.status.success(), "{out:?}");
+}
+
+/// A server nothing may talk to: `check` fails on any connection made so far.
+struct Bystander(TcpListener);
+
+impl Bystander {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        Self(listener)
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.0.local_addr().expect("address"))
+    }
+
+    fn check(&self, case: &str) {
+        match self.0.accept() {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("{case}: a connection was made: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_redirect_is_an_error_and_is_never_followed() {
+    for provider in ["openai-compat", "anthropic"] {
+        for mode in ["complete", "stream"] {
+            for status in [301, 302, 303, 307, 308] {
+                let case = format!("{provider} {mode} {status}");
+                let other = Bystander::new();
+                let (url, head) = replying_provider(format!(
+                    "HTTP/1.1 {status} Moved\r\nLocation: {}/elsewhere",
+                    other.url()
+                ));
+                let out = caig(
+                    &[
+                        mode,
+                        "--provider",
+                        provider,
+                        "--endpoint",
+                        &url,
+                        "--key-env",
+                        "CAIG_TEST_KEY",
+                        "--timeout-secs",
+                        "5",
+                    ],
+                    &[("CAIG_TEST_KEY", "not-a-real-value")],
+                );
+                head.recv().expect("a request reached the endpoint");
+                other.check(&case);
+                assert_eq!(out.status.code(), Some(1), "{case}: {out:?}");
+                assert!(out.stdout.is_empty(), "{case}: {out:?}");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(stderr.trim(), r#"{"kind":"provider"}"#, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_named_by_id_and_absent_stops_before_anything_is_sent() {
+    let dir = TempDir::new().unwrap();
+    let keys = registry(&dir, REGISTRY);
+    let keys = keys.to_str().unwrap();
+    let values = [
+        ("unset", None),
+        ("empty", Some(OsStr::new(""))),
+        ("not UTF-8", Some(OsStr::from_bytes(b"k\xff"))),
+    ];
+    for provider in ["openai-compat", "anthropic"] {
+        for mode in ["complete", "stream"] {
+            for (name, value) in values {
+                let case = format!("{provider} {mode} {name}");
+                let endpoint = Bystander::new();
+                let envs: Vec<_> = value
+                    .map(|value| ("CAIG_TEST_KEY", value))
+                    .into_iter()
+                    .collect();
+                let out = caig_os(
+                    &[
+                        mode,
+                        "--provider",
+                        provider,
+                        "--endpoint",
+                        &endpoint.url(),
+                        "--key-id",
+                        "local-main",
+                        "--keys",
+                        keys,
+                        "--timeout-secs",
+                        "2",
+                    ],
+                    &envs,
+                );
+                endpoint.check(&case);
+                assert_eq!(out.status.code(), Some(1), "{case}: {out:?}");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(stderr.trim(), r#"{"kind":"auth"}"#, "{case}");
+            }
+        }
+    }
 }

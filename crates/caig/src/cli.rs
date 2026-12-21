@@ -223,6 +223,10 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
             .map(|name| std::env::var(name).unwrap_or_default())
             .filter(|value| !value.is_empty()),
     };
+    // A key named by id must be there; only `--key-env` may go without.
+    if key.is_none() && args.key_id.is_some() && !matches!(args.provider, CliProvider::Offline) {
+        return Err(Exit::Gateway(GatewayError::Auth));
+    }
 
     let mut stdout = io::BufWriter::new(io::stdout());
     let result = if streaming {
