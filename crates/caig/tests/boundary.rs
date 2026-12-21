@@ -105,7 +105,8 @@ fn run_child(args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> (Option<i32>,
     // writer to close, and the child's stdin is one of them.
     {
         let mut pipe = child.stdin.take().expect("stdin");
-        pipe.write_all(stdin.as_bytes()).expect("write stdin");
+        // A usage error may exit before reading the request.
+        let _ = pipe.write_all(stdin.as_bytes());
     }
     let out = child.wait_with_output().expect("wait for caig");
     (
