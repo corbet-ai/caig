@@ -5,12 +5,14 @@
 //! A gateway error is reported on stderr as `{"kind":"..."}` holding the
 //! stable kind only — never provider free text, and never a key. The key,
 //! when a provider needs one, is read only from the environment variable
-//! named by `--key-env`; it never enters argv, a file, or a log.
+//! named by `--key-env`, or by the `caik` key that `--key-id` picks from the
+//! `--keys` registry; it never enters argv, a file, or a log.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use caik::{Holder, KeyKind, Registry};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT};
@@ -102,6 +104,16 @@ pub struct CallArgs {
     #[arg(long = "key-env")]
     pub key_env: Option<String>,
 
+    /// Id of a key in the `--keys` registry, in place of `--key-env`: the
+    /// environment variable its holder names is the one read. Only an API key
+    /// or OAuth token held in the environment can be used.
+    #[arg(long = "key-id", requires = "keys", conflicts_with = "key_env")]
+    pub key_id: Option<String>,
+
+    /// The `caik` registry file (`keys.toml`) that `--key-id` is looked up in.
+    #[arg(long, requires = "key_id")]
+    pub keys: Option<PathBuf>,
+
     /// Per-call timeout in seconds.
     #[arg(long = "timeout-secs", default_value_t = 600)]
     pub timeout_secs: u64,
@@ -151,9 +163,16 @@ enum Exit {
 }
 
 fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
-    // Validate `--key-env` before reading the request: an invalid name
-    // exits 2 immediately, without waiting on stdin.
-    if let Some(name) = args.key_env.as_deref() {
+    // Settle the key's variable name before reading the request: an invalid
+    // one exits 2 immediately, without waiting on stdin.
+    let key_env = match (&args.key_id, &args.keys) {
+        (Some(id), Some(registry)) => Some(key_env_of(registry, id).map_err(|why| {
+            let _ = writeln!(io::stderr(), "caig: {why}");
+            Exit::Usage
+        })?),
+        _ => args.key_env.clone(),
+    };
+    if let Some(name) = key_env.as_deref() {
         check_key_env_name(name)?;
     }
     let request_text = read_request_text(args.request.as_deref()).map_err(|_| Exit::Usage)?;
@@ -196,11 +215,10 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     let key: Option<String> = match (args.provider, key_env_default) {
         (CliProvider::Offline, _) => None,
         (_, Some(default_name)) => {
-            let name = args.key_env.as_deref().unwrap_or(default_name);
+            let name = key_env.as_deref().unwrap_or(default_name);
             std::env::var(name).ok().filter(|value| !value.is_empty())
         }
-        (_, None) => args
-            .key_env
+        (_, None) => key_env
             .as_deref()
             .map(|name| std::env::var(name).unwrap_or_default())
             .filter(|value| !value.is_empty()),
@@ -273,6 +291,28 @@ fn reject_key_fields(text: &str) -> Result<(), GatewayError> {
         return Err(GatewayError::Unsupported);
     }
     Ok(())
+}
+
+/// The environment variable the `caik` registry at `path` names for key `id`.
+/// A failure says what is wrong without echoing the id, a holder path or any
+/// other value.
+fn key_env_of(path: &Path, id: &str) -> Result<String, String> {
+    let registry = Registry::load(path).map_err(|err| format!("--keys: {err}"))?;
+    let key = registry
+        .keys
+        .into_iter()
+        .find(|key| key.id == id)
+        .ok_or("--key-id: no such key in the registry")?;
+    if !matches!(key.kind, KeyKind::ApiKey | KeyKind::OauthToken) {
+        return Err("--key-id: the key is not an API key or OAuth token".to_string());
+    }
+    match key.holder {
+        Holder::EnvVar { name } => Ok(name),
+        other => Err(format!(
+            "--key-id: the key is held in a {}; caig reads keys from the environment only",
+            other.location_kind()
+        )),
+    }
 }
 
 /// Refuse a `--key-env` name that is empty or shadows what a process needs to

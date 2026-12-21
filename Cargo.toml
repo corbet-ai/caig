@@ -11,6 +11,7 @@ repository = "https://git.corbet.ch/corbet-ai/caig.git"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+caik = { git = "https://git.corbet.ch/corbet-ai/caik.git", rev = "3b38f6411df0102fbd76af0855880667ad91e148" }
 clap = { version = "4.6.10", features = ["derive"] }
 ureq = { version = "3", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }

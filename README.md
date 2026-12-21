@@ -48,6 +48,12 @@ cargo build --release --locked -p caig
   where stderr carries only the structured kind. The key is named by
   `--key-env` and read from the environment; it is never taken from the
   request file.
+- `--key-id <id> --keys <keys.toml>` names the variable through a
+  [`caik`](https://git.corbet.ch/corbet-ai/caik) registry instead of
+  `--key-env`: the key's `env` holder gives the name, and the value is still
+  read from the environment only. An unknown id, an invalid registry, a key
+  held elsewhere (`sops_path`, `file`) or one that is not an API key or OAuth
+  token is a usage error (exit 2) that names no value of the registry.
 - A request file carrying a top-level `api_key`, `x-api-key`,
   `Authorization`, or `authorization` field is refused with kind
   `unsupported` (exit 1) before any provider is called. `--key-env`
