@@ -5,8 +5,17 @@
 use std::error::Error;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// A failure of a direct gateway call, classified without provider prose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The serde shape is internally tagged by `kind`, matching the stable
+/// [`GatewayError::kind`] strings, so a stream's error event and stored
+/// records group by the same name. This is an extension of the slice-01
+/// enum (which had no serde derives) made necessary by
+/// [`crate::types::StreamEvent::Error`] carrying a `GatewayError`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GatewayError {
     /// The credential was refused (missing, invalid, or not entitled).
     Auth,

@@ -24,4 +24,4 @@ pub mod error;
 pub mod types;
 
 pub use error::GatewayError;
-pub use types::{ContentPart, Message, Request, Response, Role, ToolDef, Usage};
+pub use types::{ContentPart, Message, Request, Response, Role, StreamEvent, ToolDef, Usage};
