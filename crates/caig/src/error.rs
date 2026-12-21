@@ -1,0 +1,81 @@
+//! Structured gateway errors: a fixed set of kinds, never free text from a
+//! provider. Each variant maps to a stable [`GatewayError::kind`] string so
+//! logs and records can group by kind without parsing prose.
+
+use std::error::Error;
+use std::fmt;
+
+/// A failure of a direct gateway call, classified without provider prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayError {
+    /// The credential was refused (missing, invalid, or not entitled).
+    Auth,
+    /// The provider asked the caller to slow down; `retry_after_secs` is the
+    /// provider-stated delay when it gave one.
+    RateLimited { retry_after_secs: Option<u64> },
+    /// The account has no credit or plan covering this call.
+    PaymentRequired,
+    /// The account's quota for this resource is exhausted.
+    QuotaExceeded,
+    /// The call could not reach the provider (DNS, connection, TLS).
+    Network,
+    /// The provider answered with a non-success status that has no more
+    /// specific kind here.
+    Provider { status: u16 },
+    /// The provider's answer could not be turned into the expected shape;
+    /// `len` is the byte length of what arrived.
+    Unparsable { len: usize },
+    /// The request asked for something this gateway does not support.
+    Unsupported,
+    /// The transport itself failed before a provider answer existed.
+    Transport,
+}
+
+impl GatewayError {
+    /// The stable machine-readable kind of this error.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            GatewayError::Auth => "auth",
+            GatewayError::RateLimited { .. } => "rate_limit",
+            GatewayError::PaymentRequired => "payment_required",
+            GatewayError::QuotaExceeded => "quota_exceeded",
+            GatewayError::Network => "network",
+            GatewayError::Provider { .. } => "provider",
+            GatewayError::Unparsable { .. } => "unparsable",
+            GatewayError::Unsupported => "unsupported",
+            GatewayError::Transport => "transport",
+        }
+    }
+
+    /// True when the source reported that this offer is exhausted or
+    /// rate-limited right now, so a caller may fall back to another offer.
+    pub fn is_exhaustion(&self) -> bool {
+        matches!(
+            self,
+            GatewayError::RateLimited { .. }
+                | GatewayError::PaymentRequired
+                | GatewayError::QuotaExceeded
+        )
+    }
+}
+
+impl fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GatewayError::Auth => f.write_str("auth"),
+            GatewayError::RateLimited { retry_after_secs } => match retry_after_secs {
+                Some(secs) => write!(f, "rate_limit (retry after {secs}s)"),
+                None => f.write_str("rate_limit"),
+            },
+            GatewayError::PaymentRequired => f.write_str("payment_required"),
+            GatewayError::QuotaExceeded => f.write_str("quota_exceeded"),
+            GatewayError::Network => f.write_str("network"),
+            GatewayError::Provider { status } => write!(f, "provider (status {status})"),
+            GatewayError::Unparsable { len } => write!(f, "unparsable ({len} bytes)"),
+            GatewayError::Unsupported => f.write_str("unsupported"),
+            GatewayError::Transport => f.write_str("transport"),
+        }
+    }
+}
+
+impl Error for GatewayError {}

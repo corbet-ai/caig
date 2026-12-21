@@ -1,0 +1,40 @@
+schema = 1
+project = "caig"
+
+[render]
+render_schema = 2
+
+# Formatting, Clippy with warnings denied, and the full test suite, on linux only.
+[checks.fmt]
+kind = "cargo"
+workspace = true
+actions = ["fmt"]
+
+[checks.clippy]
+kind = "cargo"
+workspace = true
+actions = ["clippy"]
+
+[checks.test]
+kind = "cargo"
+workspace = true
+actions = ["test"]
+
+# The release binary compile gate (following ccid's shape): never cached,
+# because a release run hands over its own environment.
+[checks.caig-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+cache = false
+
+# The release workflow of .ci/release.toml: the table itself switches it on;
+# every field takes its default (the host unit `release-publish`, started
+# with `systemctl`).
+[publish]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["fmt", "clippy", "test", "caig-release-build"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]

@@ -1,0 +1,11 @@
+schema = 1
+
+[[program]]
+name = "caig"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "caig-release-build"]
+
+[program.artifacts]
+linux-x86_64 = "caig-v{version}-x86_64-unknown-linux-gnu"
