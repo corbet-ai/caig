@@ -175,9 +175,10 @@ pub struct Request {
     /// The most output tokens to generate, when the caller set a limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// The sampling temperature, when the caller set one.
+    /// The sampling temperature, when the caller set one: the number as
+    /// written, so that `0.7` is sent as `0.7`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
+    pub temperature: Option<serde_json::Number>,
     /// The tools the model may call; empty means no tools offered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDef>,
@@ -238,7 +239,15 @@ pub struct Usage {
     /// Cached input tokens, when the provider reported them.
     pub tokens_cached: Option<u64>,
     /// Cost, when the provider reported it.
+    #[serde(default, deserialize_with = "float")]
     pub cost: Option<f64>,
+}
+
+/// Read an optional float through [`serde_json::Number`]. Inside a tagged
+/// enum (a [`StreamEvent`]) serde buffers the value first, and with
+/// `arbitrary_precision` a buffered fraction no longer reads as `f64`.
+fn float<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<f64>, D::Error> {
+    Ok(Option::<serde_json::Number>::deserialize(input)?.and_then(|number| number.as_f64()))
 }
 
 /// A gateway response.

@@ -58,7 +58,7 @@ fn full_request() -> Request {
             },
         ],
         max_tokens: Some(128),
-        temperature: Some(0.5),
+        temperature: serde_json::Number::from_f64(0.5),
         tools: vec![ToolDef {
             name: "lookup".to_string(),
             description: "look a key up".to_string(),

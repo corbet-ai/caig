@@ -296,7 +296,7 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
     if !system_parts.is_empty() {
         body.insert("system".to_string(), json!(system_parts.join("\n\n")));
     }
-    if let Some(temperature) = req.temperature {
+    if let Some(temperature) = &req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
     }
     body.insert("messages".to_string(), Value::Array(messages));

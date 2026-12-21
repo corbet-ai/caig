@@ -556,3 +556,64 @@ fn a_part_the_wire_cannot_carry_is_refused_not_dropped() {
         );
     }
 }
+
+#[test]
+fn numbers_reach_the_wire_as_they_were_written() {
+    let numbers = [
+        "123456789012345678901234567890",
+        "-9223372036854775809",
+        "100000000000000000000.5",
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    ];
+    let [big, low, fine, maximum] = numbers;
+    let text = format!(
+        r#"{{"model":"m","temperature":0.7,
+        "messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"c","name":"f",
+            "input":{{"big":{big},"low":{low},"fine":{fine}}}}}]}}],
+        "tools":[{{"name":"f","description":"d","input_schema":{{"maximum":{maximum}}}}}]}}"#
+    );
+    let req: Request = serde_json::from_str(&text).expect("request");
+
+    for body in [
+        request_body(&req, false).expect("openai-compat"),
+        caig::anthropic::request_body(&req, false).expect("anthropic"),
+    ] {
+        let sent = body.to_string();
+        for number in numbers {
+            assert!(sent.contains(number), "{number}: {sent}");
+        }
+        assert!(sent.contains(r#""temperature":0.7,"#), "{sent}");
+    }
+
+    // The same for the arguments of a call the model makes.
+    let reply = format!(
+        r#"{{"choices":[{{"message":{{"tool_calls":[{{"id":"c","function":{{"name":"f","arguments":"{{\"big\":{big}}}"}}}}]}}}}]}}"#
+    );
+    let response = map_complete_response(200, &[], reply.as_bytes()).expect("reply");
+    let out = serde_json::to_string(&response).expect("response");
+    assert!(out.contains(big), "{out}");
+}
+
+#[test]
+fn numbers_in_tagged_types_still_decode() {
+    let events = [
+        StreamEvent::UsageUpdate {
+            usage: Usage {
+                tokens_in: Some(11),
+                tokens_out: Some(7),
+                tokens_cached: Some(3),
+                cost: Some(0.000125),
+            },
+        },
+        StreamEvent::Error {
+            error: GatewayError::RateLimited {
+                retry_after_secs: Some(7),
+            },
+        },
+    ];
+    for event in events {
+        let line = serde_json::to_string(&event).expect("encode");
+        let back: StreamEvent = serde_json::from_str(&line).expect(&line);
+        assert_eq!(back, event, "{line}");
+    }
+}

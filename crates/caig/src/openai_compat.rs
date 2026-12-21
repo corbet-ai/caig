@@ -226,7 +226,7 @@ pub fn request_body(req: &Request, stream: bool) -> Result<Value, GatewayError> 
     if let Some(max_tokens) = req.max_tokens {
         body.insert("max_tokens".to_string(), json!(max_tokens));
     }
-    if let Some(temperature) = req.temperature {
+    if let Some(temperature) = &req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
     }
     if !req.tools.is_empty() {
