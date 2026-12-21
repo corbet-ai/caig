@@ -7,8 +7,9 @@
 //! counter in [`Usage`] means "the provider did not report it"; values are
 //! never invented here.
 //!
-//! Decoding tolerates fields this crate does not know (a provider may add
-//! fields over time); encoding is strict on the fields emitted here.
+//! Decoding a reply tolerates fields this crate does not know (a provider may
+//! add fields over time). Decoding a [`Request`] refuses them by name, at any
+//! depth: a misspelt setting must not be read as "not set".
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -168,6 +169,122 @@ impl fmt::Debug for ContentPart {
     }
 }
 
+/// [`ContentPart`] as a request reads it: the same parts, and no other field.
+#[derive(Deserialize)]
+#[serde(
+    remote = "ContentPart",
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum RequestPart {
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data_b64: String,
+    },
+    ImageUrl {
+        url: String,
+    },
+    Document {
+        media_type: String,
+        data_b64: String,
+        title: Option<String>,
+    },
+    DocumentUrl {
+        url: String,
+        title: Option<String>,
+    },
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        #[serde(deserialize_with = "request_parts")]
+        content: Vec<ContentPart>,
+        #[serde(default)]
+        is_error: bool,
+    },
+}
+
+fn request_parts<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<ContentPart>, D::Error> {
+    #[derive(Deserialize)]
+    struct Part(#[serde(with = "RequestPart")] ContentPart);
+    Ok(Vec::<Part>::deserialize(input)?
+        .into_iter()
+        .map(|part| part.0)
+        .collect())
+}
+
+// `serde` ignores extra fields beside a tagged unit variant, so these two
+// enums are read through a copy whose unit variants are empty structs.
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "ToolChoice",
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum StrictToolChoice {
+    Auto {
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
+    Any {
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
+    Tool {
+        name: String,
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
+    None {},
+}
+
+impl<'de> Deserialize<'de> for ToolChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        StrictToolChoice::deserialize(input)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "Thinking",
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum StrictThinking {
+    Enabled {
+        budget_tokens: u32,
+        display: Option<String>,
+    },
+    Disabled {},
+    Adaptive {
+        display: Option<String>,
+    },
+    BetweenTools {},
+}
+
+impl<'de> Deserialize<'de> for Thinking {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        StrictThinking::deserialize(input)
+    }
+}
+
 /// The role of one message in a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,10 +303,12 @@ pub enum Role {
 ///
 /// `Debug` is hand-written and redacted (see [`ContentPart`]).
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Message {
     /// Who produced this message.
     pub role: Role,
     /// The content parts, in order.
+    #[serde(deserialize_with = "request_parts")]
     pub content: Vec<ContentPart>,
 }
 
@@ -204,6 +323,7 @@ impl fmt::Debug for Message {
 
 /// A tool the model may call.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolDef {
     /// The tool's name.
     pub name: String,
@@ -251,7 +371,7 @@ fn is_unset(flag: &bool) -> bool {
 }
 
 /// How the model may use the offered tools.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolChoice {
     /// The model decides.
@@ -280,7 +400,7 @@ pub enum ToolChoice {
 
 /// The thinking setting, in the Messages API's words. Which of these a model
 /// accepts is the provider's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Thinking {
     /// Think within a token budget.
@@ -306,7 +426,7 @@ pub enum Thinking {
 /// A prompt cache breakpoint: the request is cached up to and including the
 /// block it names. `ttl` is the provider's duration word, for example `1h`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "at", rename_all = "snake_case")]
+#[serde(deny_unknown_fields, tag = "at", rename_all = "snake_case")]
 pub enum CacheBreakpoint {
     /// After the system material.
     System {
@@ -340,6 +460,7 @@ pub enum CacheBreakpoint {
 /// `Debug` is hand-written and redacted: the system instruction and every
 /// message body print as lengths, never text (see [`ContentPart`]).
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     /// The model to call, chosen by the caller from a `cai` offer — never
     /// selected by this crate.

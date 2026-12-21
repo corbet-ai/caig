@@ -132,10 +132,12 @@ fn empty_tools_are_omitted_and_decode_as_empty() {
 }
 
 #[test]
-fn unknown_fields_are_tolerated_on_decode() {
-    let json = r#"{"model":"m","messages":[],"future_field":42}"#;
-    let decoded: Request = serde_json::from_str(json).expect("deserialise request");
-    assert_eq!(decoded.model, "m");
+fn a_reply_tolerates_unknown_fields() {
+    let json = r#"{"text":"a","future_field":42,
+        "content":[{"type":"text","text":"a","citations":[]}]}"#;
+    let decoded: Response = serde_json::from_str(json).expect("deserialise response");
+    assert_eq!(decoded.text, "a");
+    assert_eq!(decoded.content.len(), 1);
 }
 
 #[test]

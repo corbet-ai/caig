@@ -179,7 +179,19 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     // Keys enter only via `--key-env`: a request carrying a key-shaped field
     // is refused before any provider is built or called.
     reject_key_fields(&request_text).map_err(Exit::Gateway)?;
-    let mut req: Request = serde_json::from_str(&request_text).map_err(|_| Exit::Usage)?;
+    let mut req: Request = serde_json::from_str(&request_text).map_err(|err| {
+        // Only the name of an unknown field is shown: the other messages of
+        // the parser can quote a value of the request.
+        let err = err.to_string();
+        if let Some(name) = err
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(name, _)| name)
+        {
+            let _ = writeln!(io::stderr(), "caig: unknown request field `{name}`");
+        }
+        Exit::Usage
+    })?;
     if streaming {
         req.stream = true;
     }

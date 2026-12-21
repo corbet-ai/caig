@@ -85,6 +85,11 @@ cargo build --release --locked -p caig
   Completions API cannot hold (an image in a tool result or an assistant
   message, a tool call in a user message, a tool result after other parts of
   its turn) is refused with kind `unsupported` before the provider is called.
+- A request field `caig` does not know is refused, at any depth, before
+  anything is sent: a usage error (exit 2) that names the field, so that a
+  misspelt setting is never read as "not set". The free-form objects (a tool
+  input or schema, `output_schema`, `metadata`, `container`) are not looked
+  into. Replies may carry fields `caig` does not know.
 - A request file carrying a top-level `api_key`, `x-api-key`,
   `Authorization`, or `authorization` field is refused with kind
   `unsupported` (exit 1) before any provider is called. `--key-env`
