@@ -147,6 +147,7 @@ fn usage_default_serialises_absent_counters_as_null() {
     assert_eq!(value["tokens_in"], serde_json::Value::Null);
     assert_eq!(value["tokens_out"], serde_json::Value::Null);
     assert_eq!(value["tokens_cached"], serde_json::Value::Null);
+    assert_eq!(value["tokens_cache_written"], serde_json::Value::Null);
     assert_eq!(value["cost"], serde_json::Value::Null);
     round_trip(&usage);
 }
@@ -171,6 +172,7 @@ fn response_round_trips() {
             tokens_in: Some(11),
             tokens_out: Some(7),
             tokens_cached: Some(3),
+            tokens_cache_written: None,
             cost: Some(0.25),
         },
         model_reported: Some("reported-model".to_string()),
@@ -212,6 +214,7 @@ fn every_stream_event_variant_round_trips() {
                 tokens_in: Some(5),
                 tokens_out: Some(2),
                 tokens_cached: None,
+                tokens_cache_written: None,
                 cost: None,
             },
         },
@@ -244,4 +247,10 @@ fn every_stream_event_variant_round_trips() {
         text_delta.contains("\"type\":\"text_delta\""),
         "{text_delta}"
     );
+}
+
+#[test]
+fn usage_written_before_the_cache_write_counter_still_reads() {
+    let usage: Usage = serde_json::from_str(r#"{"tokens_in":1,"tokens_cached":2}"#).expect("old");
+    assert_eq!(usage.tokens_cache_written, None);
 }

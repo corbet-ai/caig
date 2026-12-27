@@ -191,7 +191,7 @@ fn request_body_keeps_explicit_max_tokens_and_omits_empty_tools() {
     );
 }
 
-const SUCCESS_BODY: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"Hello, "},{"type":"text","text":"world"},{"type":"tool_use","id":"call-9","name":"lookup","input":{"key":"value"}}],"stop_reason":"tool_use","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3}}"#;
+const SUCCESS_BODY: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"test-model","content":[{"type":"text","text":"Hello, "},{"type":"text","text":"world"},{"type":"tool_use","id":"call-9","name":"lookup","input":{"key":"value"}}],"stop_reason":"tool_use","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":5}}"#;
 
 #[test]
 fn complete_maps_success_body_text_content_usage_and_key_headers() {
@@ -211,6 +211,7 @@ fn complete_maps_success_body_text_content_usage_and_key_headers() {
             tokens_in: Some(11),
             tokens_out: Some(7),
             tokens_cached: Some(3),
+            tokens_cache_written: Some(5),
             cost: None,
         }
     );
@@ -326,7 +327,7 @@ fn malformed_success_body_is_unparsable_with_length_only() {
 
 const SSE_TRANSCRIPT: &str = concat!(
     "event: message_start\n",
-    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}\n",
     "\n",
     "event: content_block_start\n",
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n",
@@ -389,6 +390,7 @@ fn streaming_maps_deltas_usage_and_done_and_ignores_ping() {
                     tokens_in: Some(11),
                     tokens_out: Some(19),
                     tokens_cached: Some(3),
+                    tokens_cache_written: Some(5),
                     cost: None,
                 }
             },
@@ -611,5 +613,21 @@ fn http_200_error_body_is_classified_by_error_object() {
     ] {
         let err = map_complete_response(200, &headers, body.as_bytes()).expect_err("error body");
         assert_eq!(err, expected, "body: {body}");
+    }
+}
+
+#[test]
+fn an_unreported_cache_write_count_is_unknown_and_zero_stays_zero() {
+    for (extra, expected) in [("", None), (r#","cache_creation_input_tokens":0"#, Some(0))] {
+        let body: &'static str = Box::leak(
+            SUCCESS_BODY
+                .replace(r#","cache_creation_input_tokens":5"#, extra)
+                .into_boxed_str(),
+        );
+        let (provider, _) = provider_with(200, Vec::new(), body);
+        let response = provider
+            .complete(&full_request(), Some(&test_key()))
+            .expect("complete");
+        assert_eq!(response.usage.tokens_cache_written, expected);
     }
 }

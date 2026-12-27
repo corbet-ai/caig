@@ -2,7 +2,7 @@
 //! model shared by every provider adapter.
 //!
 //! These types mirror what `cai` already records per attempt (response
-//! text, `tokens_in`/`tokens_out`/`tokens_cached`, `cost`, and a structured
+//! text, `tokens_in`/`tokens_out`/`tokens_cached`/`tokens_cache_written`, `cost`, and a structured
 //! error) without importing `cai`: `caig` stays a leaf crate. A `None`
 //! counter in [`Usage`] means "the provider did not report it"; values are
 //! never invented here.
@@ -578,12 +578,17 @@ impl Request {
 /// report it; values are never invented here.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
-    /// Input tokens, when the provider reported them.
+    /// Input tokens not taken from or written to the cache, when the provider
+    /// reported them.
     pub tokens_in: Option<u64>,
     /// Output tokens, when the provider reported them.
     pub tokens_out: Option<u64>,
     /// Cached input tokens, when the provider reported them.
     pub tokens_cached: Option<u64>,
+    /// Input tokens written to the cache, when the provider reported them. They
+    /// are priced apart from other input tokens.
+    #[serde(default)]
+    pub tokens_cache_written: Option<u64>,
     /// Cost, when the provider reported it.
     #[serde(default, deserialize_with = "float")]
     pub cost: Option<f64>,

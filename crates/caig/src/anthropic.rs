@@ -581,13 +581,17 @@ fn string_at(value: &Value, key: &str) -> String {
 }
 
 /// Provider usage on the wire (`input_tokens`, `output_tokens`,
-/// `cache_read_input_tokens`) as neutral [`Usage`]; absent counters stay
-/// `None`.
+/// `cache_read_input_tokens`, `cache_creation_input_tokens`) as neutral
+/// [`Usage`]; absent counters stay `None`. `input_tokens` counts neither the
+/// tokens read from the cache nor those written to it.
 fn usage_from_value(value: &Value) -> Usage {
     Usage {
         tokens_in: value.get("input_tokens").and_then(Value::as_u64),
         tokens_out: value.get("output_tokens").and_then(Value::as_u64),
         tokens_cached: value.get("cache_read_input_tokens").and_then(Value::as_u64),
+        tokens_cache_written: value
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64),
         cost: None,
     }
 }
@@ -775,6 +779,9 @@ impl StreamState {
         }
         if seen.tokens_cached.is_some() {
             self.usage.tokens_cached = seen.tokens_cached;
+        }
+        if seen.tokens_cache_written.is_some() {
+            self.usage.tokens_cache_written = seen.tokens_cache_written;
         }
     }
 }

@@ -474,14 +474,18 @@ fn tool_message(part: &ContentPart) -> Result<Value, GatewayError> {
 
 /// Provider usage on the wire (`prompt_tokens`, `completion_tokens`,
 /// `prompt_tokens_details.cached_tokens`) as neutral [`Usage`]; absent
-/// counters stay `None`.
+/// counters stay `None`. `prompt_tokens` includes `cached_tokens`, so
+/// `cached_tokens` is subtracted to match [`Usage::tokens_in`].
 fn usage_from_value(value: &Value) -> Usage {
+    let prompt_tokens = value.get("prompt_tokens").and_then(Value::as_u64);
+    let tokens_cached = value
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64);
     Usage {
-        tokens_in: value.get("prompt_tokens").and_then(Value::as_u64),
+        tokens_in: prompt_tokens.map(|total| total.saturating_sub(tokens_cached.unwrap_or(0))),
         tokens_out: value.get("completion_tokens").and_then(Value::as_u64),
-        tokens_cached: value
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64),
+        tokens_cached,
+        tokens_cache_written: None,
         cost: None,
     }
 }
@@ -652,6 +656,7 @@ fn tool_use_from_value(call: &Value) -> Option<ContentPart> {
 #[derive(Default)]
 struct StreamState {
     usage: Usage,
+    prompt_tokens: Option<u64>,
     stop_reason: Option<String>,
     tool_ids: HashMap<u64, String>,
     started: HashSet<String>,
@@ -659,16 +664,21 @@ struct StreamState {
 
 impl StreamState {
     fn merge_usage(&mut self, value: &Value) {
-        let seen = usage_from_value(value);
-        if seen.tokens_in.is_some() {
-            self.usage.tokens_in = seen.tokens_in;
+        if let Some(prompt_tokens) = value.get("prompt_tokens").and_then(Value::as_u64) {
+            self.prompt_tokens = Some(prompt_tokens);
         }
-        if seen.tokens_out.is_some() {
-            self.usage.tokens_out = seen.tokens_out;
+        if let Some(tokens_out) = value.get("completion_tokens").and_then(Value::as_u64) {
+            self.usage.tokens_out = Some(tokens_out);
         }
-        if seen.tokens_cached.is_some() {
-            self.usage.tokens_cached = seen.tokens_cached;
+        if let Some(cached) = value
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.usage.tokens_cached = Some(cached);
         }
+        self.usage.tokens_in = self
+            .prompt_tokens
+            .map(|total| total.saturating_sub(self.usage.tokens_cached.unwrap_or(0)));
     }
 }
 

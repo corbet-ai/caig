@@ -222,9 +222,10 @@ fn complete_maps_string_content_and_usage() {
     assert_eq!(
         response.usage,
         Usage {
-            tokens_in: Some(11),
+            tokens_in: Some(8),
             tokens_out: Some(7),
             tokens_cached: Some(3),
+            tokens_cache_written: None,
             cost: None,
         }
     );
@@ -351,9 +352,10 @@ fn streaming_maps_deltas_tool_fragments_usage_and_done() {
             },
             StreamEvent::UsageUpdate {
                 usage: Usage {
-                    tokens_in: Some(11),
+                    tokens_in: Some(8),
                     tokens_out: Some(19),
                     tokens_cached: Some(3),
+                    tokens_cache_written: None,
                     cost: None,
                 }
             },
@@ -612,6 +614,7 @@ fn numbers_in_tagged_types_still_decode() {
                 tokens_in: Some(11),
                 tokens_out: Some(7),
                 tokens_cached: Some(3),
+                tokens_cache_written: None,
                 cost: Some(0.000125),
             },
         },
@@ -747,5 +750,101 @@ fn http_200_error_body_is_classified_by_error_object() {
     ] {
         let err = map_complete_response(200, &headers, body.as_bytes()).expect_err("error body");
         assert_eq!(err, expected, "body: {body}");
+    }
+}
+
+#[test]
+fn usage_excludes_cached_tokens_across_complete_and_stream_chunks() {
+    for (usage_json, expected) in [
+        (
+            r#"{"prompt_tokens":11,"completion_tokens":7}"#,
+            Usage {
+                tokens_in: Some(11),
+                tokens_out: Some(7),
+                tokens_cached: None,
+                tokens_cache_written: None,
+                cost: None,
+            },
+        ),
+        (
+            r#"{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":0}}"#,
+            Usage {
+                tokens_in: Some(11),
+                tokens_out: Some(7),
+                tokens_cached: Some(0),
+                tokens_cache_written: None,
+                cost: None,
+            },
+        ),
+        (
+            r#"{"prompt_tokens":3,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":5}}"#,
+            Usage {
+                tokens_in: Some(0),
+                tokens_out: Some(7),
+                tokens_cached: Some(5),
+                tokens_cache_written: None,
+                cost: None,
+            },
+        ),
+        (
+            r#"{"prompt_tokens_details":{"cached_tokens":3}}"#,
+            Usage {
+                tokens_in: None,
+                tokens_out: None,
+                tokens_cached: Some(3),
+                tokens_cache_written: None,
+                cost: None,
+            },
+        ),
+    ] {
+        let body = format!(
+            r#"{{"choices":[{{"message":{{"content":"ok"}},"finish_reason":"stop"}}],"usage":{usage_json}}}"#
+        );
+        let resp = map_complete_response(200, &[], body.as_bytes()).expect("complete reply");
+        assert_eq!(resp.usage, expected, "usage: {usage_json}");
+    }
+
+    for chunks in [
+        // prompt_tokens before cached_tokens
+        vec![
+            r#"{"prompt_tokens":11}"#,
+            r#"{"prompt_tokens_details":{"cached_tokens":3},"completion_tokens":7}"#,
+        ],
+        // both in chunk 1, later chunk repeats prompt_tokens without details
+        vec![
+            r#"{"prompt_tokens":11,"prompt_tokens_details":{"cached_tokens":3}}"#,
+            r#"{"prompt_tokens":11,"completion_tokens":7}"#,
+        ],
+        // cached_tokens before prompt_tokens
+        vec![
+            r#"{"prompt_tokens_details":{"cached_tokens":3}}"#,
+            r#"{"prompt_tokens":11,"completion_tokens":7}"#,
+        ],
+    ] {
+        let mut body = String::new();
+        for usage in &chunks {
+            body.push_str(&format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        let (provider, _) = provider_with(200, Vec::new(), &body);
+        let mut last_usage = None;
+        provider
+            .stream(&full_request(), None, &mut |event| {
+                if let StreamEvent::UsageUpdate { usage } = event {
+                    last_usage = Some(usage);
+                }
+            })
+            .expect("stream");
+        assert_eq!(
+            last_usage,
+            Some(Usage {
+                tokens_in: Some(8),
+                tokens_out: Some(7),
+                tokens_cached: Some(3),
+                tokens_cache_written: None,
+                cost: None,
+            }),
+            "chunks: {chunks:?}"
+        );
     }
 }
