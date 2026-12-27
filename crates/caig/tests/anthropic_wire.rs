@@ -508,3 +508,108 @@ fn a_streamed_stop_sequence_is_reported_with_the_end() {
         })
     );
 }
+
+#[test]
+fn stream_rejects_unterminated_empty_and_non_sse_replies() {
+    let raw_error = r#"{"type":"error","error":{"type":"overloaded_error"}}"#;
+    let truncated = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+    );
+    for (body, expected) in [
+        ("", GatewayError::Unparsable { len: 0 }),
+        ("<html>502</html>", GatewayError::Unparsable { len: 16 }),
+        (
+            raw_error,
+            GatewayError::Unparsable {
+                len: raw_error.len(),
+            },
+        ),
+        (
+            truncated,
+            GatewayError::Unparsable {
+                len: truncated.len(),
+            },
+        ),
+    ] {
+        let (provider, _) = provider_with(200, Vec::new(), body);
+        let err = provider
+            .stream(&full_request(), Some(&test_key()), &mut |_| {})
+            .expect_err("unterminated or non-SSE stream must fail");
+        assert_eq!(err, expected, "body: {body:?}");
+    }
+    let (provider, _) = provider_with(302, Vec::new(), "");
+    let err = provider
+        .stream(&full_request(), Some(&test_key()), &mut |_| {})
+        .expect_err("302 must fail");
+    assert_eq!(err, GatewayError::Provider { status: Some(302) });
+}
+
+#[test]
+fn overloaded_error_preserves_retry_after_header() {
+    for status in [529, 429] {
+        let headers = vec![("Retry-After".to_string(), "30".to_string())];
+        let (provider, _) = provider_with(status, headers, OVERLOADED_BODY);
+        let err = provider
+            .complete(&full_request(), Some(&test_key()))
+            .expect_err("overloaded fails");
+        assert_eq!(
+            err,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(30)
+            },
+            "status {status}"
+        );
+    }
+}
+
+#[test]
+fn streaming_error_object_without_top_level_type_fails() {
+    let body = concat!(
+        "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"detail\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (provider, _) = provider_with(200, Vec::new(), body);
+    let err = provider
+        .stream(&full_request(), Some(&test_key()), &mut |_| {})
+        .expect_err("error object must fail stream");
+    assert_eq!(
+        err,
+        GatewayError::RateLimited {
+            retry_after_secs: None
+        }
+    );
+}
+
+#[test]
+fn http_200_error_body_is_classified_by_error_object() {
+    for (headers, body, expected) in [
+        (
+            vec![],
+            r#"{"type":"error","error":{"type":"authentication_error"}}"#,
+            GatewayError::Auth,
+        ),
+        (
+            vec![("Retry-After".to_string(), "15".to_string())],
+            r#"{"type":"error","error":{"type":"rate_limit_error"}}"#,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(15),
+            },
+        ),
+        (
+            vec![("Retry-After".to_string(), "10".to_string())],
+            r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(10),
+            },
+        ),
+        (
+            vec![],
+            r#"{"type":"error","error":{"type":"api_error"}}"#,
+            GatewayError::Provider { status: None },
+        ),
+    ] {
+        let err = map_complete_response(200, &headers, body.as_bytes()).expect_err("error body");
+        assert_eq!(err, expected, "body: {body}");
+    }
+}

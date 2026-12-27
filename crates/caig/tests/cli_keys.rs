@@ -383,3 +383,64 @@ fn a_call_to_this_machine_takes_no_proxy() {
         assert!(lines.contains("not-a-real-value"), "{provider}: {lines}");
     }
 }
+
+#[test]
+fn an_invalid_registry_does_not_echo_key_id() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        (
+            "invalid-env-name",
+            "[[keys]]\nid = \"prod-anthropic\"\nkind = \"api-key\"\nholder = { env = { name = \"lower_case\" } }\n",
+        ),
+        (
+            "duplicate-id",
+            "[[keys]]\nid = \"prod-anthropic\"\nkind = \"api-key\"\nholder = { env = { name = \"KEY_ONE\" } }\n[[keys]]\nid = \"prod-anthropic\"\nkind = \"api-key\"\nholder = { env = { name = \"KEY_TWO\" } }\n",
+        ),
+        (
+            "invalid-rotation",
+            "[[keys]]\nid = \"prod-anthropic\"\nkind = \"api-key\"\nholder = { env = { name = \"KEY_ONE\" } }\nrotation = { interval_days = 0 }\n",
+        ),
+    ];
+    for (kind, text) in cases {
+        let keys = registry(&dir, text);
+        let out = caig(
+            &[
+                "complete",
+                "--key-id",
+                "prod-anthropic",
+                "--keys",
+                keys.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(2), "{kind}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(kind), "{kind}: {stderr}");
+        assert!(!stderr.contains("prod-anthropic"), "{kind}: {stderr}");
+    }
+}
+
+#[test]
+fn non_utf8_key_env_for_openai_compat_fails_with_auth_without_sending() {
+    for mode in ["complete", "stream"] {
+        let endpoint = Bystander::new();
+        let out = caig_os(
+            &[
+                mode,
+                "--provider",
+                "openai-compat",
+                "--endpoint",
+                &endpoint.url(),
+                "--key-env",
+                "CAIG_TEST_KEY",
+                "--timeout-secs",
+                "2",
+            ],
+            &[("CAIG_TEST_KEY", OsStr::from_bytes(b"k\xff"))],
+        );
+        endpoint.check(mode);
+        assert_eq!(out.status.code(), Some(1), "{mode}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.trim(), r#"{"kind":"auth"}"#, "{mode}");
+    }
+}

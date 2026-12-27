@@ -250,15 +250,20 @@ fn complete_is_keyless_without_a_key() {
             .expect("keyless complete");
         assert_eq!(response.text, "Hello there");
     }
+    let (stream_provider, stream_seen) = provider_with(200, Vec::new(), SSE_TRANSCRIPT);
     let mut events = Vec::new();
-    provider
+    stream_provider
         .stream(&full_request(), None, &mut |e| events.push(e))
         .expect("keyless stream");
+    assert!(!events.is_empty());
     let seen = seen.lock().expect("mock lock");
-    assert_eq!(seen.calls.len(), 3);
+    let stream_seen = stream_seen.lock().expect("mock lock");
+    assert_eq!(seen.calls.len(), 2);
+    assert_eq!(stream_seen.calls.len(), 1);
     assert!(
         seen.calls
             .iter()
+            .chain(stream_seen.calls.iter())
             .all(|(_, headers, _)| !headers.iter().any(|(n, _)| n == "authorization")),
         "no Authorization header without a key"
     );
@@ -620,5 +625,127 @@ fn numbers_in_tagged_types_still_decode() {
         let line = serde_json::to_string(&event).expect("encode");
         let back: StreamEvent = serde_json::from_str(&line).expect(&line);
         assert_eq!(back, event, "{line}");
+    }
+}
+
+#[test]
+fn stream_rejects_unterminated_empty_and_non_sse_replies() {
+    let raw_error = r#"{"error":{"code":"insufficient_quota"}}"#;
+    let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    for (body, expected) in [
+        ("", GatewayError::Unparsable { len: 0 }),
+        ("<html>502</html>", GatewayError::Unparsable { len: 16 }),
+        (
+            raw_error,
+            GatewayError::Unparsable {
+                len: raw_error.len(),
+            },
+        ),
+        (
+            truncated,
+            GatewayError::Unparsable {
+                len: truncated.len(),
+            },
+        ),
+    ] {
+        let (provider, _) = provider_with(200, Vec::new(), body);
+        let err = provider
+            .stream(&full_request(), None, &mut |_| {})
+            .expect_err("unterminated or non-SSE stream must fail");
+        assert_eq!(err, expected, "body: {body:?}");
+    }
+    let (provider, _) = provider_with(302, Vec::new(), "");
+    let err = provider
+        .stream(&full_request(), None, &mut |_| {})
+        .expect_err("302 must fail");
+    assert_eq!(err, GatewayError::Provider { status: Some(302) });
+}
+
+/// A server that forgets `[DONE]` has still given its whole answer.
+#[test]
+fn a_finished_answer_without_the_end_mark_is_done() {
+    let body =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let (provider, _) = provider_with(200, Vec::new(), body);
+    let mut events = Vec::new();
+    provider
+        .stream(&full_request(), None, &mut |event| events.push(event))
+        .expect("a finished answer");
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { stop_reason: Some(reason), .. }) if reason == "stop"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn missing_message_and_refusal_are_not_empty_successes() {
+    for body in [
+        r#"{"choices":[{"text":"hello"}]}"#,
+        r#"{"choices":[{}]}"#,
+        r#"{"choices":[{"message":"not-an-object"}]}"#,
+    ] {
+        let err = map_complete_response(200, &[], body.as_bytes()).expect_err("bad shape");
+        assert_eq!(
+            err,
+            GatewayError::Unparsable { len: body.len() },
+            "body: {body}"
+        );
+    }
+    let refusal =
+        r#"{"choices":[{"message":{"content":null,"refusal":"denied"},"finish_reason":"stop"}]}"#;
+    let err = map_complete_response(200, &[], refusal.as_bytes()).expect_err("refusal");
+    assert_eq!(err, GatewayError::Provider { status: None });
+    assert!(!err.to_string().contains("denied"));
+    assert!(!format!("{err:?}").contains("denied"));
+
+    for ok_body in [
+        r#"{"choices":[{"message":{"content":"ok","refusal":null},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"message":{"content":"ok","refusal":""},"finish_reason":"stop"}]}"#,
+    ] {
+        let resp = map_complete_response(200, &[], ok_body.as_bytes()).expect("ok reply");
+        assert_eq!(resp.text, "ok");
+    }
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"refusal\":\"denied\"}}]}\n\ndata: [DONE]\n\n";
+    let (provider, _) = provider_with(200, Vec::new(), sse);
+    let err = provider
+        .stream(&full_request(), None, &mut |_| {})
+        .expect_err("streamed refusal");
+    assert_eq!(err, GatewayError::Provider { status: None });
+}
+
+#[test]
+fn http_200_error_body_is_classified_by_error_object() {
+    for (headers, body, expected) in [
+        (
+            vec![],
+            r#"{"error":{"type":"authentication_error"}}"#,
+            GatewayError::Auth,
+        ),
+        (
+            vec![],
+            r#"{"error":{"code":"invalid_api_key"}}"#,
+            GatewayError::Auth,
+        ),
+        (
+            vec![("Retry-After".to_string(), "15".to_string())],
+            r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(15),
+            },
+        ),
+        (
+            vec![],
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            GatewayError::QuotaExceeded,
+        ),
+        (
+            vec![],
+            r#"{"error":{"type":"unknown_err"}}"#,
+            GatewayError::Provider { status: None },
+        ),
+    ] {
+        let err = map_complete_response(200, &headers, body.as_bytes()).expect_err("error body");
+        assert_eq!(err, expected, "body: {body}");
     }
 }

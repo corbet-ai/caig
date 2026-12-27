@@ -145,14 +145,16 @@ impl Provider for OpenAiCompatProvider {
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<(), GatewayError> {
         let mut reply = self.send(req, key, true)?;
-        if reply.status >= 400 {
+        if !(200..300).contains(&reply.status) {
             // An error reply is a JSON error body, not an SSE stream.
             let bytes = read_bounded(&mut reply.body, MAX_BODY_BYTES)?;
             return Err(map_http_error(reply.status, &reply.headers, &bytes));
         }
         let mut reader = BufReader::new(reply.body);
         let mut state = StreamState::default();
+        let mut bytes_seen = 0usize;
         while let Some(line) = read_line_bounded(&mut reader, MAX_STREAM_LINE_BYTES)? {
+            bytes_seen += line.len();
             let Some(payload) = sse_data_payload(&line) else {
                 continue;
             };
@@ -166,7 +168,16 @@ impl Provider for OpenAiCompatProvider {
             }
             handle_stream_payload(payload, &mut state, sink)?;
         }
-        Ok(())
+        // Some servers close the stream without `[DONE]`. With a finish reason the answer
+        // is whole; without one it was cut off, or it never was a stream.
+        if state.stop_reason.is_some() {
+            sink(StreamEvent::Done {
+                stop_reason: state.stop_reason.clone(),
+                stop_sequence: None,
+            });
+            return Ok(());
+        }
+        Err(GatewayError::Unparsable { len: bytes_seen })
     }
 }
 
@@ -516,15 +527,23 @@ pub fn map_complete_response(
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => {
-            return Err(if status >= 400 {
+            return Err(if !(200..300).contains(&status) {
                 map_http_error(status, headers, body)
             } else {
                 GatewayError::Unparsable { len: body.len() }
             });
         }
     };
-    if status >= 400 || parsed.get("error").is_some_and(Value::is_object) {
+    if !(200..300).contains(&status) {
         return Err(map_http_error(status, headers, body));
+    }
+    if let Some(error) = parsed.get("error").filter(|error| error.is_object()) {
+        return Err(match stream_error(error) {
+            GatewayError::RateLimited { .. } => GatewayError::RateLimited {
+                retry_after_secs: retry_after_secs(headers),
+            },
+            other => other,
+        });
     }
     let Some(choice) = parsed
         .get("choices")
@@ -533,16 +552,23 @@ pub fn map_complete_response(
     else {
         return Err(GatewayError::Unparsable { len: body.len() });
     };
-    let message = choice.get("message");
+    let Some(message) = choice.get("message").and_then(Value::as_object) else {
+        return Err(GatewayError::Unparsable { len: body.len() });
+    };
     let mut content: Vec<ContentPart> = Vec::new();
-    if let Some(value) = message.and_then(|message| message.get("content")) {
+    if let Some(value) = message.get("content") {
         content.extend(content_from_value(value));
     }
-    if let Some(tool_calls) = message
-        .and_then(|message| message.get("tool_calls"))
-        .and_then(Value::as_array)
-    {
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         content.extend(tool_calls.iter().filter_map(tool_use_from_value));
+    }
+    if content.is_empty()
+        && message
+            .get("refusal")
+            .and_then(Value::as_str)
+            .is_some_and(|refusal| !refusal.is_empty())
+    {
+        return Err(GatewayError::Provider { status: None });
     }
     let text: String = content
         .iter()
@@ -662,6 +688,13 @@ fn handle_stream_payload(
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
+                if delta
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|refusal| !refusal.is_empty())
+                {
+                    return Err(GatewayError::Provider { status: None });
+                }
                 if let Some(text) = delta.get("content").and_then(Value::as_str)
                     && !text.is_empty()
                 {

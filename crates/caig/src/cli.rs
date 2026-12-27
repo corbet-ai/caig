@@ -232,10 +232,16 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
             let name = key_env.as_deref().unwrap_or(default_name);
             std::env::var(name).ok().filter(|value| !value.is_empty())
         }
-        (_, None) => key_env
-            .as_deref()
-            .map(|name| std::env::var(name).unwrap_or_default())
-            .filter(|value| !value.is_empty()),
+        (_, None) => match key_env.as_deref() {
+            None => None,
+            Some(name) => match std::env::var(name) {
+                Ok(value) if !value.is_empty() => Some(value),
+                Ok(_) | Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(Exit::Gateway(GatewayError::Auth));
+                }
+            },
+        },
     };
     // A key named by id must be there; only `--key-env` may go without.
     if key.is_none() && args.key_id.is_some() && !matches!(args.provider, CliProvider::Offline) {
@@ -331,7 +337,7 @@ fn reject_key_fields(text: &str) -> Result<(), GatewayError> {
 /// A failure says what is wrong without echoing the id, a holder path or any
 /// other value.
 fn key_env_of(path: &Path, id: &str) -> Result<String, String> {
-    let registry = Registry::load(path).map_err(|err| format!("--keys: {err}"))?;
+    let registry = Registry::load(path).map_err(|err| format!("--keys: {}", err.kind))?;
     let key = registry
         .keys
         .into_iter()

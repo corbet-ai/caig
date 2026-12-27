@@ -260,14 +260,16 @@ impl Provider for AnthropicProvider {
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<(), GatewayError> {
         let mut reply = self.send(req, key, true)?;
-        if reply.status >= 400 {
+        if !(200..300).contains(&reply.status) {
             // An error reply is a JSON error body, not an SSE stream.
             let bytes = read_bounded(&mut reply.body, MAX_BODY_BYTES)?;
             return Err(map_http_error(reply.status, &reply.headers, &bytes));
         }
         let mut reader = BufReader::new(reply.body);
         let mut state = StreamState::default();
+        let mut bytes_seen = 0usize;
         while let Some(line) = read_line_bounded(&mut reader, MAX_STREAM_LINE_BYTES)? {
+            bytes_seen += line.len();
             let Some(payload) = crate::provider::sse_data_payload(&line) else {
                 continue;
             };
@@ -275,6 +277,9 @@ impl Provider for AnthropicProvider {
                 continue;
             }
             handle_stream_payload(payload, &mut state, sink)?;
+        }
+        if !state.saw_done {
+            return Err(GatewayError::Unparsable { len: bytes_seen });
         }
         Ok(())
     }
@@ -604,7 +609,7 @@ fn map_http_error(status: u16, headers: &[(String, String)], body: &[u8]) -> Gat
         && error_type(&value) == Some("overloaded_error")
     {
         return GatewayError::RateLimited {
-            retry_after_secs: None,
+            retry_after_secs: retry_after_secs(headers),
         };
     }
     match status {
@@ -638,15 +643,23 @@ pub fn map_complete_response(
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => {
-            return Err(if status >= 400 {
+            return Err(if !(200..300).contains(&status) {
                 map_http_error(status, headers, body)
             } else {
                 GatewayError::Unparsable { len: body.len() }
             });
         }
     };
-    if status >= 400 || parsed.get("error").is_some_and(Value::is_object) {
+    if !(200..300).contains(&status) {
         return Err(map_http_error(status, headers, body));
+    }
+    if parsed.get("error").is_some_and(Value::is_object) {
+        return Err(match stream_error(&parsed) {
+            GatewayError::RateLimited { .. } => GatewayError::RateLimited {
+                retry_after_secs: retry_after_secs(headers),
+            },
+            other => other,
+        });
     }
     let Some(blocks) = parsed.get("content").and_then(Value::as_array) else {
         return Err(GatewayError::Unparsable { len: body.len() });
@@ -748,6 +761,7 @@ struct StreamState {
     tool_ids: HashMap<u64, String>,
     /// The signature of each open thinking block, by block index.
     signatures: HashMap<u64, String>,
+    saw_done: bool,
 }
 
 impl StreamState {
@@ -775,6 +789,9 @@ fn handle_stream_payload(
 ) -> Result<(), GatewayError> {
     let value: Value = serde_json::from_str(payload)
         .map_err(|_| GatewayError::Unparsable { len: payload.len() })?;
+    if value.get("error").is_some_and(Value::is_object) {
+        return Err(stream_error(&value));
+    }
     let Some(kind) = value.get("type").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -892,6 +909,7 @@ fn handle_stream_payload(
             Ok(())
         }
         "message_stop" => {
+            state.saw_done = true;
             sink(StreamEvent::Done {
                 stop_reason: state.stop_reason.clone(),
                 stop_sequence: state.stop_sequence.clone(),
