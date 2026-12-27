@@ -44,8 +44,8 @@ cargo build --release --locked -p caig
 
 - The API key reaches only the provider HTTP header (`x-api-key`, or
   `Authorization: Bearer …` for OpenAI-compatible endpoints). It never
-  appears in argv, stdout, stderr, or an error — including on failure,
-  where stderr carries only the structured kind. The key is named by
+  appears in argv, stdout, stderr, or an error — including on gateway failure
+  (exit 1), where stderr carries only the structured kind. The key is named by
   `--key-env` and read from the environment; it is never taken from the
   request file.
 - `--key-id <id> --keys <keys.toml>` names the variable through a
@@ -53,9 +53,9 @@ cargo build --release --locked -p caig
   `--key-env`: the key's `env` holder gives the name, and the value is still
   read from the environment only. An unknown id, an invalid registry, a key
   held elsewhere (`sops_path`, `file`) or one that is not an API key or OAuth
-  token is a usage error (exit 2) that names no value of the registry. A
-  named variable that is unset, empty or not UTF-8 is kind `auth` (exit 1)
-  and nothing is sent, also for an OpenAI-compatible endpoint.
+  token is a usage error (exit 2) that names no value of the registry. For a
+  live provider, a named variable that is unset, empty or not UTF-8 is kind
+  `auth` (exit 1) and nothing is sent, also for an OpenAI-compatible endpoint.
 - No redirect is followed, so the key and the request reach the endpoint
   only: a 3xx reply is kind `provider` (exit 1).
 - A key is sent over `https`, or over `http` to this machine (`localhost`, a
@@ -68,7 +68,7 @@ cargo build --release --locked -p caig
   `container`, `user_id`, `cache` breakpoints, a tool's `strict` and a tool
   result's `is_error`. The OpenAI-compatible adapter refuses as `unsupported`
   what its API has no field for: `thinking`, `top_k`, `container`,
-  `inference_geo`, `cache` and `is_error`.
+  `inference_geo`, `cache` and `is_error: true`.
 - Besides text, images, tool calls and results, a message can hold
   `image_url`, `document`, `document_url`, `thinking` and
   `redacted_thinking` parts. A reply keeps its thinking blocks, and they and
@@ -83,8 +83,6 @@ cargo build --release --locked -p caig
   [`caih`](https://git.corbet.ch/corbet-ai/caih)'s `ErrorInfo`, for journals,
   with the HTTP status, the retry delay and the length where there is one. A
   streamed error of no recognised type has no status.
-  `caih` still writes the kind `unsupported` as `harness_error`, until every
-  reader of its journals knows it.
 - Numbers in a request and in a reply's tool arguments go through without
   rounding (serde_json's `arbitrary_precision`, which Cargo also
   turns on for every other user of serde_json in the same build).

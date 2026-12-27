@@ -93,21 +93,10 @@ fn text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-/// Frame one raw SSE line: return the `data:` payload, and `None` for blank
-/// lines, comment/keep-alive lines (`:`-prefixed), and the non-data fields
+/// The `data:` payload of one SSE line: returns `None` for blank lines,
+/// comment/keep-alive lines (`:`-prefixed), and the non-data fields
 /// (`event:`, `id:`, `retry:`). Adapters map the payload to a
 /// [`StreamEvent`]; `[DONE]` carries no event.
-pub fn parse_sse_line(line: &str) -> Option<StreamEvent> {
-    let payload = sse_data_payload(line)?;
-    if payload.trim() == "[DONE]" {
-        return None;
-    }
-    None
-}
-
-/// The `data:` payload of one SSE line, under the framing rules of
-/// [`parse_sse_line`]. Adapters that map payloads themselves (slice 04)
-/// call this directly.
 pub fn sse_data_payload(line: &str) -> Option<&str> {
     // Tolerate a line ending as either `\n` or `\r\n` (or a lone trailing
     // `\r`): strip the `\n` first so the `\r` of a CRLF ending is exposed.
@@ -182,14 +171,12 @@ mod tests {
 
     #[test]
     fn sse_framing_skips_non_data_lines() {
-        assert_eq!(parse_sse_line(": keep-alive"), None);
-        assert_eq!(parse_sse_line(""), None);
-        assert_eq!(parse_sse_line("event: message"), None);
-        assert_eq!(parse_sse_line("id: 7"), None);
-        assert_eq!(parse_sse_line("retry: 100"), None);
-        assert_eq!(parse_sse_line("data: [DONE]"), None);
-        // A data payload maps to an event in the adapters, not here.
-        assert_eq!(parse_sse_line("data: {\"type\":\"ping\"}"), None);
+        assert_eq!(sse_data_payload(": keep-alive"), None);
+        assert_eq!(sse_data_payload(""), None);
+        assert_eq!(sse_data_payload("\r\n"), None);
+        assert_eq!(sse_data_payload("event: message"), None);
+        assert_eq!(sse_data_payload("id: 7"), None);
+        assert_eq!(sse_data_payload("retry: 100"), None);
         assert_eq!(sse_data_payload("data: hello"), Some("hello"));
         assert_eq!(sse_data_payload("data:hello"), Some("hello"));
         assert_eq!(sse_data_payload("data:  x"), Some(" x"));

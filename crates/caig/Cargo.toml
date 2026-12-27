@@ -8,7 +8,6 @@ description = "Gateway: all direct model calls, streaming and non-text included"
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 caih.workspace = true
 caik.workspace = true
 clap.workspace = true

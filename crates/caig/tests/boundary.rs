@@ -11,7 +11,7 @@
 //! No real key anywhere: the fake key is assembled from pieces on separate
 //! lines (`let part_a = ...`), so no single source line is key-shaped.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -33,10 +33,6 @@ fn boundary_key() -> String {
 
 const CANNED_REPLY: &str = r#"{"id":"msg_boundary","type":"message","role":"assistant","content":[{"type":"text","text":"boundary answer"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 /// A one-shot HTTP server on localhost: it records the raw request bytes and
 /// answers a canned Messages reply, so a child run exercises the real
 /// transport without any network.
@@ -46,27 +42,35 @@ fn spawn_canned_server() -> (u16, Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let recorded_in_thread = Arc::clone(&recorded);
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept one connection");
-        // Read only up to the end of the header block: the key travels there,
-        // and the client may send the body in a later segment (waiting for it
-        // here could deadlock). The recorded bytes are checked for exactly
-        // one header-carried key.
+        let (stream, _) = listener.accept().expect("accept one connection");
+        // Read headers and the full body so the check covers the entire HTTP
+        // request, not just the header block.
+        let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        while find_subslice(&buf, b"\r\n\r\n").is_none() {
-            let read = stream.read(&mut chunk).expect("read request");
-            if read == 0 {
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).expect("read request header");
+            if read == 0 || line == "\r\n" {
+                buf.extend_from_slice(line.as_bytes());
                 break;
             }
-            buf.extend_from_slice(&chunk[..read]);
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().expect("parse content-length");
+            }
+            buf.extend_from_slice(line.as_bytes());
         }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).expect("read request body");
+        buf.extend_from_slice(&body);
         *recorded_in_thread.lock().expect("recorded lock") = buf;
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             CANNED_REPLY.len(),
             CANNED_REPLY
         );
-        stream
+        reader
+            .get_mut()
             .write_all(response.as_bytes())
             .expect("write response");
     });
