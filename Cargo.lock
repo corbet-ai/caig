@@ -120,7 +120,7 @@ dependencies = [
 [[package]]
 name = "caih"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=61938889db029767b7d3f15426ef0ff39d83e31c#61938889db029767b7d3f15426ef0ff39d83e31c"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=662181500d6b277462bde1a7d772204da3971be1#662181500d6b277462bde1a7d772204da3971be1"
 dependencies = [
  "anyhow",
  "cfrgl",
@@ -134,7 +134,7 @@ dependencies = [
 [[package]]
 name = "caik"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caik.git?rev=7bbe4a4adcddc246ca2e728e11c80ba9e01cf9ac#7bbe4a4adcddc246ca2e728e11c80ba9e01cf9ac"
+source = "git+https://git.corbet.ch/corbet-ai/caik.git?rev=4fd84f4bb1dcca3d437584c72765c7749ae576ab#4fd84f4bb1dcca3d437584c72765c7749ae576ab"
 dependencies = [
  "serde",
  "serde_json",

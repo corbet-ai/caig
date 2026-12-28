@@ -10,8 +10,8 @@ publish = false
 repository = "https://git.corbet.ch/corbet-ai/caig.git"
 
 [workspace.dependencies]
-caih = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "61938889db029767b7d3f15426ef0ff39d83e31c" }
-caik = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caik.git", rev = "7bbe4a4adcddc246ca2e728e11c80ba9e01cf9ac" }
+caih = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "662181500d6b277462bde1a7d772204da3971be1" }
+caik = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caik.git", rev = "4fd84f4bb1dcca3d437584c72765c7749ae576ab" }
 clap = { version = "4.6.10", features = ["derive"] }
 ureq = { version = "3", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
