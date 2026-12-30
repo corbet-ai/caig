@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use caih::ErrorKind;
 use serde_json::{Value, json};
 
 use crate::cli::{AccessArgs, CliProvider, Exit, Line, exit_gateway, exit_success, exit_usage};
@@ -68,18 +69,18 @@ struct Reply {
     request_id: Option<String>,
 }
 
-/// Why there is no answer: a word for programs, the HTTP status it stands for, and words for
+/// Why there is no answer: a kind for programs, the HTTP status it stands for, and words for
 /// people. No number stands in the words: `caih` reads what a starter says and would take a 402
 /// that counts tokens for a bill.
 struct Fault {
-    kind: &'static str,
+    kind: ErrorKind,
     code: Option<u16>,
     words: String,
     retry_after_secs: Option<u64>,
 }
 
 impl Fault {
-    fn new(kind: &'static str, words: &str) -> Self {
+    fn new(kind: ErrorKind, words: &str) -> Self {
         Fault {
             kind,
             code: None,
@@ -107,8 +108,14 @@ impl From<&GatewayError> for Fault {
             GatewayError::Unparsable { .. } => (None, "the reply could not be read"),
             GatewayError::Unsupported => (None, "not sent: this provider takes no such request"),
         };
+        // A reply nobody can read is the provider's failure. "Unparsable" would say it of ours: that
+        // is what `caih` calls the output of a program it cannot read.
+        let kind = match err {
+            GatewayError::Unparsable { .. } => ErrorKind::ProviderError,
+            _ => info.kind,
+        };
         Fault {
-            kind: info.kind.as_str(),
+            kind,
             code,
             words: words.to_owned(),
             retry_after_secs: info.retry_after_secs,
@@ -178,7 +185,7 @@ fn ask(line: Line, request: Request, silent: Duration) -> Result<Reply, Fault> {
         let left = silent.saturating_sub(heard.silent_for());
         if left.is_zero() {
             let words = "timed out: the provider sent nothing for too long";
-            return Err(Fault::new("network_error", words));
+            return Err(Fault::new(ErrorKind::NetworkError, words));
         }
         match told.recv_timeout(left) {
             Ok(reply) => return reply.map_err(|err| (&err).into()),
@@ -217,16 +224,17 @@ fn fault_of(reply: &Reply) -> Option<Fault> {
     match reply.stop_reason.as_deref() {
         // The limit asked for, or a lower one of the provider: both happen.
         Some("max_tokens" | "length" | "model_context_window_exceeded") => Some(Fault::new(
-            "cut_off",
+            ErrorKind::CutOff,
             "the answer was cut off before its end",
         )),
         Some("refusal" | "content_filter") => Some(Fault::new(
-            "refused",
+            ErrorKind::Refused,
             "a filter of the provider refused the question or the answer",
         )),
-        _ if reply.text.trim().is_empty() => {
-            Some(Fault::new("empty", "the answer came without a word"))
-        }
+        _ if reply.text.trim().is_empty() => Some(Fault::new(
+            ErrorKind::Empty,
+            "the answer came without a word",
+        )),
         _ => None,
     }
 }
@@ -394,7 +402,7 @@ fn part(name: &str, bytes: Vec<u8>) -> Option<Vec<ContentPart>> {
 mod tests {
     use super::*;
     use caih::harness::{Output, parse};
-    use caih::{ErrorKind, proc::Outcome};
+    use caih::proc::Outcome;
 
     /// What `caih` makes of a starter that ends like this.
     fn read(reply: &Reply, fault: Option<&Fault>) -> (caih::Parsed, Option<ErrorKind>) {
@@ -446,14 +454,14 @@ mod tests {
             (GatewayError::QuotaExceeded, ErrorKind::QuotaExceeded),
             (GatewayError::Network, ErrorKind::NetworkError),
             (GatewayError::Transport, ErrorKind::NetworkError),
-            // Nothing that a caller could act on: only that it failed.
-            (provider(Some(500)), ErrorKind::NonZeroExit),
-            (provider(None), ErrorKind::NonZeroExit),
+            (provider(Some(500)), ErrorKind::ProviderError),
+            (provider(None), ErrorKind::ProviderError),
             (
                 GatewayError::Unparsable { len: 429 },
-                ErrorKind::NonZeroExit,
+                ErrorKind::ProviderError,
             ),
-            (GatewayError::Unsupported, ErrorKind::NonZeroExit),
+            // Never sent: it must not count against anybody.
+            (GatewayError::Unsupported, ErrorKind::Unsupported),
         ] {
             let (_, kind) = read(&Reply::default(), Some(&(&err).into()));
             assert_eq!(kind, Some(want), "{err:?}");
@@ -476,10 +484,10 @@ mod tests {
         assert_eq!(ended("whole", Some("stop")), None);
         // Some providers name no reason.
         assert_eq!(ended("whole", None), None);
-        assert_eq!(ended("<svg", Some("max_tokens")), Some("cut_off"));
-        assert_eq!(ended("<svg", Some("length")), Some("cut_off"));
-        assert_eq!(ended("I", Some("refusal")), Some("refused"));
-        assert_eq!(ended(" \n", Some("end_turn")), Some("empty"));
+        assert_eq!(ended("<svg", Some("max_tokens")), Some(ErrorKind::CutOff));
+        assert_eq!(ended("<svg", Some("length")), Some(ErrorKind::CutOff));
+        assert_eq!(ended("I", Some("refusal")), Some(ErrorKind::Refused));
+        assert_eq!(ended(" \n", Some("end_turn")), Some(ErrorKind::Empty));
     }
 
     #[test]

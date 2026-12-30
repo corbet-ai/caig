@@ -115,7 +115,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "caig"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "caih",
@@ -129,8 +129,8 @@ dependencies = [
 
 [[package]]
 name = "caih"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=662181500d6b277462bde1a7d772204da3971be1#662181500d6b277462bde1a7d772204da3971be1"
+version = "0.2.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=1c73fa971358a054318877ad1a796ce348075f28#1c73fa971358a054318877ad1a796ce348075f28"
 dependencies = [
  "anyhow",
  "cfrgl",
