@@ -21,6 +21,7 @@
 //!   text from a provider.
 
 pub mod anthropic;
+mod ask;
 pub mod cli;
 pub mod error;
 pub mod openai_compat;

@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::error::GatewayError;
 use crate::provider::Provider;
@@ -42,6 +43,11 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// Default per-call timeout for the provider, matching the CLI default.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long connecting may take, encryption included. A provider that is away is told apart from
+/// one that thinks for long: only the second is worth the whole timeout of a call. Generous, for
+/// a machine under full load.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Cap on a non-streaming reply body read into memory.
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
@@ -102,7 +108,8 @@ pub(crate) fn key_may_go_to(url: &str) -> bool {
 /// as opaque transport errors. A redirect is never followed, so the key and
 /// the request reach the endpoint only; a 3xx reply is a
 /// [`GatewayError::Provider`] error. A call to this machine takes no proxy;
-/// the others follow `HTTP(S)_PROXY`.
+/// the others follow `HTTP(S)_PROXY`. A certificate counts when this machine
+/// trusts it, so an endpoint with a certificate of one's own works too.
 pub struct UreqTransport {
     agent: ureq::Agent,
 }
@@ -114,6 +121,14 @@ impl UreqTransport {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(timeout))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            // Some providers turn the default name of a library away.
+            .user_agent(concat!("caig/", env!("CARGO_PKG_VERSION")))
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
@@ -808,6 +823,11 @@ fn handle_stream_payload(
             if let Some(usage) = value.pointer("/message/usage") {
                 state.merge_usage(usage);
             }
+            let named = |at: &str| value.pointer(at).and_then(Value::as_str).map(str::to_owned);
+            sink(StreamEvent::Started {
+                model_reported: named("/message/model"),
+                request_id: named("/message/id"),
+            });
             Ok(())
         }
         "content_block_start" => {

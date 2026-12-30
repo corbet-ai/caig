@@ -20,21 +20,23 @@ kind = "cargo"
 workspace = true
 actions = ["test"]
 
-# The release binary compile gate (following ccid's shape): never cached,
-# because a release run hands over its own environment.
-[checks.caig-release-build]
-kind = "commands"
-commands = [["bash", ".ci/release-build.sh"]]
-cache = false
-
-# The release workflow of .ci/release.toml: the table itself switches it on;
-# every field takes its default (the host unit `release-publish`, started
-# with `systemctl`).
-[publish]
-
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["fmt", "clippy", "test", "caig-release-build"]
+checks = ["fmt", "clippy", "test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+# The release of the caig program (.ci/release.toml): one static x86_64 Linux binary, built only when a release is dispatched.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[publish]
+unit = "cidrpublish"   # the release chain; the default unit is the older flow
+
+[toolchain]
+
+[runtime]

@@ -22,6 +22,27 @@ Direct calls enter at the run step: the orchestrator has picked an offer,
 a slot is reserved, and the run issues its model calls through this
 gateway.
 
+## Ask
+
+```bash
+echo "Which of these are vegetables?" |
+  caig ask --endpoint https://api.example.org --key-env EXAMPLE_KEY --model some-model --inputs notes/
+```
+
+One question in plain words on standard input, one answer on standard output. The files of
+`--inputs` go along under their names: texts, pictures (PNG, JPEG, GIF, WebP) and PDFs; anything
+else, a link included, stops the call before anything is sent. `--provider openai-compat` speaks the
+Chat Completions API instead of the Anthropic Messages API; `--header 'NAME: VALUE'` adds a header a
+provider asks for (never a key).
+
+An answer comes back whole or not at all: one that was cut off at `--max-tokens`, refused by a filter
+or came without a word is an error (exit 1), and so is a provider that sends nothing for
+`--silent-secs`. With `--json` the outcome is one line in the form of Claude Code's
+`--output-format json`, for an error too, with the model that really answered and the tokens it took.
+
+`caig complete` and `caig stream` take a whole request as JSON instead, for everything `ask` has no
+flag for.
+
 ## Build and check
 
 ```bash

@@ -332,6 +332,10 @@ fn streaming_maps_deltas_tool_fragments_usage_and_done() {
     assert_eq!(
         events,
         vec![
+            StreamEvent::Started {
+                model_reported: None,
+                request_id: Some("c1".to_string()),
+            },
             StreamEvent::TextDelta {
                 text: "Hello, ".to_string()
             },

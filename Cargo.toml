@@ -3,7 +3,7 @@ members = ["crates/caig"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 publish = false
@@ -13,7 +13,8 @@ repository = "https://git.corbet.ch/corbet-ai/caig.git"
 caih = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "662181500d6b277462bde1a7d772204da3971be1" }
 caik = { version = "0.1.0", git = "https://git.corbet.ch/corbet-ai/caik.git", rev = "4fd84f4bb1dcca3d437584c72765c7749ae576ab" }
 clap = { version = "4.6.10", features = ["derive"] }
-ureq = { version = "3", features = ["json"] }
+base64 = "0.23.1"
+ureq = { version = "3.6.1", features = ["json", "platform-verifier"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # `arbitrary_precision`: a number in a tool input or schema goes through as
 # written, not rounded to a double.

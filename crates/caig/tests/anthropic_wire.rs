@@ -368,6 +368,10 @@ fn streaming_maps_deltas_usage_and_done_and_ignores_ping() {
     assert_eq!(
         events,
         vec![
+            StreamEvent::Started {
+                model_reported: Some("test-model".to_string()),
+                request_id: Some("msg_1".to_string()),
+            },
             StreamEvent::TextDelta {
                 text: "Hello, ".to_string()
             },

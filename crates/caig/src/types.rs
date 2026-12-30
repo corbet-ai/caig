@@ -653,6 +653,16 @@ impl fmt::Debug for Response {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
+    /// The provider took the request.
+    Started {
+        /// The model it says it serves, when it says so. Behind a router this
+        /// is the one that was picked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_reported: Option<String>,
+        /// The provider's request id, when it reported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     /// A chunk of response text.
     TextDelta {
         /// The text chunk.
@@ -712,6 +722,14 @@ pub enum StreamEvent {
 impl fmt::Debug for StreamEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StreamEvent::Started {
+                model_reported,
+                request_id,
+            } => f
+                .debug_struct("Started")
+                .field("model_reported", model_reported)
+                .field("request_id", request_id)
+                .finish(),
             StreamEvent::TextDelta { text } => f
                 .debug_struct("TextDelta")
                 .field("text_len", &text.len())

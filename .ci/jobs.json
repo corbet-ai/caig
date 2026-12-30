@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "18f59b53a3ba767794f83951c035c27d05f98ffaa0503660a2a8d7f98f4eb9c4",
+  "manifest_sha256": "76acc7ff1439eb7bc07a816233f0ae91e5b553f679af8abf997cec1d41a4bcf3",
   "jobs": {
     "verify": {
       "job": "verify",
@@ -11,7 +11,6 @@
         "fmt",
         "clippy",
         "test",
-        "caig-release-build",
         "portable-paths"
       ],
       "workflow": "ci",

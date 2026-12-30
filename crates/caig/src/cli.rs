@@ -1,21 +1,30 @@
 //! The `caig` command line: one `Request` in, one `Response` (or one
-//! `StreamEvent` per line when streaming) out.
+//! `StreamEvent` per line when streaming) out, and [`ask`](crate::ask) for a
+//! question in plain words.
 //!
 //! Exit codes: `0` success; `2` usage or parse error; `1` gateway error.
 //! A gateway error is reported on stderr as `{"kind":"..."}` holding the
-//! stable kind only — never provider free text, and never a key. The key,
-//! when a provider needs one, is read only from the environment variable
-//! named by `--key-env`, or by the `caik` key that `--key-id` picks from the
-//! `--keys` registry; it never enters argv, a file, or a log.
+//! stable kind only (`ask` says it in words) — never provider free text, and
+//! never a key. The key, when a provider needs one, is read only from the
+//! environment variable named by `--key-env`, or by the `caik` key that
+//! `--key-id` picks from the `--keys` registry; it never enters argv, a file,
+//! or a log.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use caik::{Holder, KeyKind, Registry};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::Value;
+use ureq::http::{HeaderName, HeaderValue};
 
-use crate::anthropic::{AnthropicProvider, DEFAULT_ENDPOINT, key_may_go_to};
+use crate::anthropic::{
+    AnthropicProvider, DEFAULT_ENDPOINT, HttpReply, HttpTransport, UreqTransport, key_may_go_to,
+};
+use crate::ask::AskArgs;
 use crate::error::GatewayError;
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::provider::{OfflineProvider, Provider};
@@ -39,9 +48,9 @@ pub fn exit_usage() -> ExitCode {
 /// Built-in offline reply (served without `--fixture`).
 const DEFAULT_OFFLINE_REPLY: &str = "(offline)";
 
-/// Where direct model calls enter: a `Request` JSON in (stdin or
-/// `--request FILE`) and either one `Response` JSON object or, for
-/// `stream`, one `StreamEvent` JSON object per line out.
+/// Where direct model calls enter: a question in words (`ask`), or a
+/// `Request` JSON (stdin or `--request FILE`) and either one `Response` JSON
+/// object or, for `stream`, one `StreamEvent` JSON object per line out.
 #[derive(Debug, Parser)]
 #[command(name = "caig", version)]
 pub struct Cli {
@@ -51,6 +60,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Ask one question in plain words on standard input, with the files it speaks of, and print
+    /// the answer.
+    Ask(Box<AskArgs>),
     /// Complete the request and print one `Response` JSON object.
     Complete(CallArgs),
     /// Stream the request; print one `StreamEvent` JSON object per line.
@@ -83,9 +95,17 @@ pub struct CallArgs {
     #[arg(long)]
     pub request: Option<PathBuf>,
 
-    /// The provider to call.
-    #[arg(long, value_enum, default_value_t = CliProvider::Offline)]
-    pub provider: CliProvider,
+    #[command(flatten)]
+    pub access: AccessArgs,
+}
+
+/// Where a call goes, and with which key; shared by all commands.
+#[derive(Debug, clap::Args)]
+pub struct AccessArgs {
+    /// The provider to call. Without it `ask` speaks the Anthropic Messages API, and `complete`
+    /// and `stream` stay offline.
+    #[arg(long, value_enum)]
+    pub provider: Option<CliProvider>,
 
     /// The provider endpoint URL. Operator data; the offline provider does
     /// not use it, the Anthropic provider defaults to its public Messages
@@ -113,6 +133,11 @@ pub struct CallArgs {
     /// The `caik` registry file (`keys.toml`) that `--key-id` is looked up in.
     #[arg(long, requires = "key_id")]
     pub keys: Option<PathBuf>,
+
+    /// A further header of the call, `NAME: VALUE`; may be repeated. Never a key: that one is
+    /// named with `--key-env`, since everybody on this machine can read an argument.
+    #[arg(long, value_name = "NAME: VALUE")]
+    pub header: Vec<String>,
 
     /// Per-call timeout in seconds.
     #[arg(long = "timeout-secs", default_value_t = 600)]
@@ -142,6 +167,7 @@ pub fn run() -> ExitCode {
 impl Cli {
     fn run(self) -> ExitCode {
         let (args, streaming) = match self.command {
+            Cmd::Ask(args) => return crate::ask::run(&args),
             Cmd::Complete(args) => (args, false),
             Cmd::Stream(args) => (args, true),
         };
@@ -157,24 +183,219 @@ impl Cli {
 }
 
 /// How a run failed, at the granularity the exit codes need.
-enum Exit {
+pub(crate) enum Exit {
     Usage,
     Gateway(GatewayError),
+}
+
+/// A provider with the key it gets.
+pub(crate) struct Line {
+    pub(crate) provider: Box<dyn Provider + Send>,
+    pub(crate) key: Option<String>,
+    pub(crate) heard: Heard,
+}
+
+/// When a provider was last heard of.
+#[derive(Debug, Clone)]
+pub(crate) struct Heard(Arc<Mutex<Instant>>);
+
+impl Heard {
+    fn now() -> Self {
+        Heard(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn note(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    pub(crate) fn silent_for(&self) -> Duration {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+    }
+}
+
+/// What the commands put around the production transport: the caller's further headers, and a
+/// note of each sign of life. The bytes themselves count, not the events made of them: a provider
+/// whose model thinks for long sends signs that make no event.
+struct Wire {
+    inner: UreqTransport,
+    headers: Vec<(String, String)>,
+    heard: Heard,
+}
+
+impl HttpTransport for Wire {
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<HttpReply, GatewayError> {
+        let all: Vec<_> = headers.iter().chain(&self.headers).cloned().collect();
+        self.heard.note();
+        let mut reply = self.inner.post(url, &all, body)?;
+        self.heard.note();
+        reply.body = Box::new(Noting {
+            inner: reply.body,
+            heard: self.heard.clone(),
+        });
+        Ok(reply)
+    }
+}
+
+struct Noting {
+    inner: Box<dyn Read + Send>,
+    heard: Heard,
+}
+
+impl Read for Noting {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.heard.note();
+        }
+        Ok(n)
+    }
+}
+
+/// Header names that carry a key.
+const KEY_HEADERS: [&str; 5] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+];
+
+/// One `--header`. What is wrong is said without repeating the value: it could be a key.
+fn header(text: &str) -> Result<(String, String), &'static str> {
+    let (name, value) = text.split_once(':').ok_or("--header takes NAME: VALUE")?;
+    let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+    if HeaderName::from_bytes(name.as_bytes()).is_err() || HeaderValue::from_str(value).is_err() {
+        return Err("--header: not a valid name and value");
+    }
+    if KEY_HEADERS.contains(&name.as_str()) {
+        return Err("--header: a key is named with --key-env, never given as a header");
+    }
+    Ok((name, value.to_owned()))
+}
+
+impl AccessArgs {
+    /// The name of the variable that holds the key, if one was named, checked.
+    pub(crate) fn key_name(&self) -> Result<Option<String>, Exit> {
+        let key_env = match (&self.key_id, &self.keys) {
+            (Some(id), Some(registry)) => Some(key_env_of(registry, id).map_err(|why| {
+                let _ = writeln!(io::stderr(), "caig: {why}");
+                Exit::Usage
+            })?),
+            _ => self.key_env.clone(),
+        };
+        if let Some(name) = key_env.as_deref() {
+            check_key_env_name(name)?;
+        }
+        Ok(key_env)
+    }
+
+    /// The provider asked for, or `default`, with its key. `key_env` comes from [`Self::key_name`].
+    pub(crate) fn open(&self, default: CliProvider, key_env: Option<String>) -> Result<Line, Exit> {
+        let headers = self
+            .header
+            .iter()
+            .map(|text| header(text))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|why| {
+                let _ = writeln!(io::stderr(), "caig: {why}");
+                Exit::Usage
+            })?;
+        let timeout = Duration::from_secs(self.timeout_secs);
+        let heard = Heard::now();
+        let wire = Box::new(Wire {
+            inner: UreqTransport::new(timeout),
+            headers,
+            heard: heard.clone(),
+        });
+        let which = self.provider.unwrap_or(default);
+        // The key is read only from the named environment variable, and only for
+        // providers that need one; the offline provider reads no secret, so an
+        // unset `--key-env` name never fails there. Each provider chooses its
+        // own default variable name when `--key-env` is absent (anthropic:
+        // `ANTHROPIC_API_KEY`).
+        let provider: Box<dyn Provider + Send> = match which {
+            CliProvider::Offline => {
+                let reply = load_reply(self.fixture.as_deref()).map_err(|_| Exit::Usage)?;
+                Box::new(OfflineProvider::new(reply))
+            }
+            CliProvider::Anthropic => {
+                let endpoint = self.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT);
+                Box::new(AnthropicProvider::with_transport(endpoint, timeout, wire))
+            }
+            CliProvider::OpenaiCompat => {
+                let endpoint = self
+                    .endpoint
+                    .as_deref()
+                    .filter(|endpoint| !endpoint.is_empty())
+                    .ok_or(Exit::Gateway(GatewayError::Unsupported))?;
+                Box::new(OpenAiCompatProvider::with_transport(
+                    endpoint, timeout, wire,
+                ))
+            }
+        };
+        let key = self.key(which, key_env.as_deref())?;
+        Ok(Line {
+            provider,
+            key,
+            heard,
+        })
+    }
+
+    fn key(&self, which: CliProvider, key_env: Option<&str>) -> Result<Option<String>, Exit> {
+        let key_env_default = match which {
+            CliProvider::Offline | CliProvider::OpenaiCompat => None,
+            CliProvider::Anthropic => Some(ANTHROPIC_KEY_ENV_DEFAULT),
+        };
+        let key: Option<String> = match (which, key_env_default) {
+            (CliProvider::Offline, _) => None,
+            (_, Some(default_name)) => {
+                let name = key_env.unwrap_or(default_name);
+                std::env::var(name).ok().filter(|value| !value.is_empty())
+            }
+            (_, None) => match key_env {
+                None => None,
+                Some(name) => match std::env::var(name) {
+                    Ok(value) if !value.is_empty() => Some(value),
+                    Ok(_) | Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(Exit::Gateway(GatewayError::Auth));
+                    }
+                },
+            },
+        };
+        // A key named by id must be there; only `--key-env` may go without.
+        if key.is_none() && self.key_id.is_some() && which != CliProvider::Offline {
+            return Err(Exit::Gateway(GatewayError::Auth));
+        }
+        // The providers refuse this too; here the reason can be said.
+        if key.is_some()
+            && self
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !key_may_go_to(endpoint))
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "caig: a key is sent over https, or over http to this machine only"
+            );
+            return Err(Exit::Usage);
+        }
+        Ok(key)
+    }
 }
 
 fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
     // Settle the key's variable name before reading the request: an invalid
     // one exits 2 immediately, without waiting on stdin.
-    let key_env = match (&args.key_id, &args.keys) {
-        (Some(id), Some(registry)) => Some(key_env_of(registry, id).map_err(|why| {
-            let _ = writeln!(io::stderr(), "caig: {why}");
-            Exit::Usage
-        })?),
-        _ => args.key_env.clone(),
-    };
-    if let Some(name) = key_env.as_deref() {
-        check_key_env_name(name)?;
-    }
+    let key_env = args.access.key_name()?;
     let request_text = read_request_text(args.request.as_deref()).map_err(|_| Exit::Usage)?;
     // Keys enter only via `--key-env`: a request carrying a key-shaped field
     // is refused before any provider is built or called.
@@ -198,68 +419,7 @@ fn execute(args: &CallArgs, streaming: bool) -> Result<(), Exit> {
         req.stream = true;
     }
 
-    let timeout = std::time::Duration::from_secs(args.timeout_secs);
-    // The key is read only from the named environment variable, and only for
-    // providers that need one; the offline provider reads no secret, so an
-    // unset `--key-env` name never fails there. Each provider chooses its
-    // own default variable name when `--key-env` is absent (anthropic:
-    // `ANTHROPIC_API_KEY`).
-    let provider: Box<dyn Provider> = match args.provider {
-        CliProvider::Offline => {
-            let reply = load_reply(args.fixture.as_deref()).map_err(|_| Exit::Usage)?;
-            Box::new(OfflineProvider::new(reply))
-        }
-        CliProvider::Anthropic => {
-            let endpoint = args
-                .endpoint
-                .as_deref()
-                .unwrap_or(DEFAULT_ENDPOINT)
-                .to_string();
-            Box::new(AnthropicProvider::new(endpoint, timeout))
-        }
-        CliProvider::OpenaiCompat => Box::new(
-            OpenAiCompatProvider::try_new(args.endpoint.as_deref(), timeout)
-                .map_err(Exit::Gateway)?,
-        ),
-    };
-    let key_env_default = match args.provider {
-        CliProvider::Offline | CliProvider::OpenaiCompat => None,
-        CliProvider::Anthropic => Some(ANTHROPIC_KEY_ENV_DEFAULT),
-    };
-    let key: Option<String> = match (args.provider, key_env_default) {
-        (CliProvider::Offline, _) => None,
-        (_, Some(default_name)) => {
-            let name = key_env.as_deref().unwrap_or(default_name);
-            std::env::var(name).ok().filter(|value| !value.is_empty())
-        }
-        (_, None) => match key_env.as_deref() {
-            None => None,
-            Some(name) => match std::env::var(name) {
-                Ok(value) if !value.is_empty() => Some(value),
-                Ok(_) | Err(std::env::VarError::NotPresent) => None,
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    return Err(Exit::Gateway(GatewayError::Auth));
-                }
-            },
-        },
-    };
-    // A key named by id must be there; only `--key-env` may go without.
-    if key.is_none() && args.key_id.is_some() && !matches!(args.provider, CliProvider::Offline) {
-        return Err(Exit::Gateway(GatewayError::Auth));
-    }
-    // The providers refuse this too; here the reason can be said.
-    if key.is_some()
-        && args
-            .endpoint
-            .as_deref()
-            .is_some_and(|endpoint| !key_may_go_to(endpoint))
-    {
-        let _ = writeln!(
-            io::stderr(),
-            "caig: a key is sent over https, or over http to this machine only"
-        );
-        return Err(Exit::Usage);
-    }
+    let Line { provider, key, .. } = args.access.open(CliProvider::Offline, key_env)?;
 
     let mut stdout = io::BufWriter::new(io::stdout());
     let result = if streaming {

@@ -660,6 +660,8 @@ struct StreamState {
     stop_reason: Option<String>,
     tool_ids: HashMap<u64, String>,
     started: HashSet<String>,
+    /// Whether [`StreamEvent::Started`] was sent: every chunk repeats what it holds.
+    saw_start: bool,
 }
 
 impl StreamState {
@@ -694,6 +696,14 @@ fn handle_stream_payload(
         .map_err(|_| GatewayError::Unparsable { len: payload.len() })?;
     if let Some(error) = value.get("error").filter(|error| error.is_object()) {
         return Err(stream_error(error));
+    }
+    if !state.saw_start {
+        state.saw_start = true;
+        let named = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        sink(StreamEvent::Started {
+            model_reported: named("model"),
+            request_id: named("id"),
+        });
     }
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
         for choice in choices {
