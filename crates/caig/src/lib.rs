@@ -26,6 +26,7 @@ pub mod cli;
 pub mod error;
 pub mod openai_compat;
 pub mod provider;
+mod speak;
 pub mod types;
 
 pub use anthropic::AnthropicProvider;

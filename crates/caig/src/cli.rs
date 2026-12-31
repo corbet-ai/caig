@@ -1,10 +1,11 @@
 //! The `caig` command line: one `Request` in, one `Response` (or one
-//! `StreamEvent` per line when streaming) out, and [`ask`](crate::ask) for a
-//! question in plain words.
+//! `StreamEvent` per line when streaming) out, [`ask`](crate::ask) for a
+//! question in plain words, and [`speak`](crate::speak) for a text that is to
+//! be heard.
 //!
 //! Exit codes: `0` success; `2` usage or parse error; `1` gateway error.
 //! A gateway error is reported on stderr as `{"kind":"..."}` holding the
-//! stable kind only (`ask` says it in words) — never provider free text, and
+//! stable kind only (`ask` and `speak` say it in words) — never provider free text, and
 //! never a key. The key, when a provider needs one, is read only from the
 //! environment variable named by `--key-env`, or by the `caik` key that
 //! `--key-id` picks from the `--keys` registry; it never enters argv, a file,
@@ -28,6 +29,7 @@ use crate::ask::AskArgs;
 use crate::error::GatewayError;
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::provider::{OfflineProvider, Provider};
+use crate::speak::{SpeakArgs, VoicesArgs};
 use crate::types::Request;
 
 /// Process exit codes of the `caig` binary.
@@ -63,6 +65,11 @@ enum Cmd {
     /// Ask one question in plain words on standard input, with the files it speaks of, and print
     /// the answer.
     Ask(Box<AskArgs>),
+    /// Speak the text on standard input and write the sound to a file. Every word of the text is
+    /// spoken: how it should sound goes into `--manner`.
+    Speak(SpeakArgs),
+    /// List who can speak: every voice with its language and what it sounds like.
+    Voices(VoicesArgs),
     /// Complete the request and print one `Response` JSON object.
     Complete(CallArgs),
     /// Stream the request; print one `StreamEvent` JSON object per line.
@@ -168,6 +175,8 @@ impl Cli {
     fn run(self) -> ExitCode {
         let (args, streaming) = match self.command {
             Cmd::Ask(args) => return crate::ask::run(&args),
+            Cmd::Speak(args) => return crate::speak::run(&args),
+            Cmd::Voices(args) => return crate::speak::voices(&args),
             Cmd::Complete(args) => (args, false),
             Cmd::Stream(args) => (args, true),
         };
@@ -260,11 +269,12 @@ impl Read for Noting {
 }
 
 /// Header names that carry a key.
-const KEY_HEADERS: [&str; 5] = [
+const KEY_HEADERS: [&str; 6] = [
     "authorization",
     "proxy-authorization",
     "x-api-key",
     "api-key",
+    "x-goog-api-key",
     "cookie",
 ];
 
@@ -517,7 +527,7 @@ fn key_env_of(path: &Path, id: &str) -> Result<String, String> {
 
 /// Refuse a `--key-env` name that is empty or shadows what a process needs to
 /// run (`PATH`, `HOME`), as a usage error.
-fn check_key_env_name(name: &str) -> Result<(), Exit> {
+pub(crate) fn check_key_env_name(name: &str) -> Result<(), Exit> {
     if name.is_empty() || name == "PATH" || name == "HOME" {
         return Err(Exit::Usage);
     }

@@ -43,6 +43,31 @@ or came without a word is an error (exit 1), and so is a provider that sends not
 `caig complete` and `caig stream` take a whole request as JSON instead, for everything `ask` has no
 flag for.
 
+## Speak
+
+```bash
+caig voices --language de
+caig speak --model gemini-3.8-flash-tts --voice de-ch-podcaster-2 --out greeting.wav <<< "Guten Tag."
+caig speak --model gemini-3.8-flash-tts --voice Anna=kore --voice Ben=puck --out talk.wav < talk.txt
+```
+
+A text on standard input, a sound file out, spoken by the Gemini API; the key is in `GEMINI_API_KEY`
+(or the variable `--key-env` names). Every word of the text is heard, so how it should sound is said
+apart from it: `--manner "calm and friendly"`. For a talk between two people each gets a voice, and
+every turn of the text begins with its speaker and a colon.
+
+A voice is always named: the provider would choose one, but not say which. `caig voices` lists them
+all, with `--json` as an array with everything the provider says of each.
+
+A key of a project without a payment method costs nothing and has a small number of calls a minute
+and a day. A limit of the minute is waited for; the one of the day ends the command with the kind
+`quota_exceeded` and the seconds until the next day begins (`retry_after`). The text and the sound
+are not kept by the provider (`store: false`).
+
+The provider calls a sound complete although sentences are missing when a text is longer than its
+model can speak in one go (about ten minutes). Nothing in the reply shows it, so keep to that length,
+or compare the words of the finished file with the text.
+
 ## Build and check
 
 ```bash
@@ -63,8 +88,9 @@ cargo build --release --locked -p caig
 
 ## Security boundary
 
-- The API key reaches only the provider HTTP header (`x-api-key`, or
-  `Authorization: Bearer …` for OpenAI-compatible endpoints). It never
+- The API key reaches only the provider HTTP header (`x-api-key`,
+  `Authorization: Bearer …` for OpenAI-compatible endpoints, or `x-goog-api-key` for
+  `speak` and `voices`). It never
   appears in argv, stdout, stderr, or an error — including on gateway failure
   (exit 1), where stderr carries only the structured kind. The key is named by
   `--key-env` and read from the environment; it is never taken from the

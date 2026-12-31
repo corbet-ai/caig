@@ -136,6 +136,69 @@ impl UreqTransport {
     }
 }
 
+/// `request` as it goes out: past any proxy when it stays on this machine, and with `headers`.
+fn addressed<B>(
+    request: ureq::RequestBuilder<B>,
+    url: &str,
+    headers: &[(String, String)],
+) -> ureq::RequestBuilder<B> {
+    let mut request = request;
+    if url
+        .parse::<ureq::http::Uri>()
+        .is_ok_and(|uri| is_this_machine(&uri))
+    {
+        request = request.config().proxy(None).build();
+    }
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    request
+}
+
+/// What came back, whatever its status. A redirect is an error: it is never followed.
+fn reply_of(response: ureq::http::Response<ureq::Body>) -> Result<HttpReply, GatewayError> {
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(GatewayError::Provider {
+            status: Some(status),
+        });
+    }
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let (_, body) = response.into_parts();
+    Ok(HttpReply {
+        status,
+        headers,
+        body: Box::new(body.into_reader()),
+    })
+}
+
+impl UreqTransport {
+    /// GET `url` with `query` and `headers`. Not part of [`HttpTransport`]: a model is only ever
+    /// posted to, and what a provider lists is read by the commands alone.
+    pub(crate) fn get(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(String, String)],
+    ) -> Result<HttpReply, GatewayError> {
+        let request = addressed(self.agent.get(url), url, headers);
+        let response = request
+            .query_pairs(query.iter().copied())
+            .call()
+            .map_err(|_| GatewayError::Network)?;
+        reply_of(response)
+    }
+}
+
 impl fmt::Debug for UreqTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UreqTransport").finish_non_exhaustive()
@@ -149,40 +212,10 @@ impl HttpTransport for UreqTransport {
         headers: &[(String, String)],
         body: &Value,
     ) -> Result<HttpReply, GatewayError> {
-        let mut request = self.agent.post(url);
-        if url
-            .parse::<ureq::http::Uri>()
-            .is_ok_and(|uri| is_this_machine(&uri))
-        {
-            request = request.config().proxy(None).build();
-        }
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request.send_json(body).map_err(|_| GatewayError::Network)?;
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            return Err(GatewayError::Provider {
-                status: Some(status),
-            });
-        }
-        let headers: Vec<(String, String)> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        let (_, body) = response.into_parts();
-        let reader: Box<dyn Read + Send> = Box::new(body.into_reader());
-        Ok(HttpReply {
-            status,
-            headers,
-            body: reader,
-        })
+        let response = addressed(self.agent.post(url), url, headers)
+            .send_json(body)
+            .map_err(|_| GatewayError::Network)?;
+        reply_of(response)
     }
 }
 

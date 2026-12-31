@@ -61,26 +61,27 @@ pub struct AskArgs {
 
 /// What came back.
 #[derive(Debug, Default)]
-struct Reply {
-    text: String,
-    usage: Usage,
-    stop_reason: Option<String>,
-    model: Option<String>,
-    request_id: Option<String>,
+pub(crate) struct Reply {
+    pub(crate) text: String,
+    pub(crate) usage: Usage,
+    pub(crate) stop_reason: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) request_id: Option<String>,
 }
 
 /// Why there is no answer: a kind for programs, the HTTP status it stands for, and words for
 /// people. No number stands in the words: `caih` reads what a starter says and would take a 402
 /// that counts tokens for a bill.
-struct Fault {
-    kind: ErrorKind,
-    code: Option<u16>,
-    words: String,
-    retry_after_secs: Option<u64>,
+#[derive(Debug)]
+pub(crate) struct Fault {
+    pub(crate) kind: ErrorKind,
+    pub(crate) code: Option<u16>,
+    pub(crate) words: String,
+    pub(crate) retry_after_secs: Option<u64>,
 }
 
 impl Fault {
-    fn new(kind: ErrorKind, words: &str) -> Self {
+    pub(crate) fn new(kind: ErrorKind, words: &str) -> Self {
         Fault {
             kind,
             code: None,
@@ -126,14 +127,15 @@ impl From<&GatewayError> for Fault {
 /// Ask, print, and say by the exit code whether there is an answer: `0` yes, `1` no, `2` when
 /// nothing could be sent.
 pub(crate) fn run(args: &AskArgs) -> ExitCode {
+    let say = |reply: &Reply, fault: Option<&Fault>| print("ask", args.json, reply, fault);
     let (request, line) = match prepare(args) {
         Ok(ready) => ready,
         Err(Exit::Usage) => return exit_usage(),
-        Err(Exit::Gateway(err)) => return print(args, &Reply::default(), Some(&(&err).into())),
+        Err(Exit::Gateway(err)) => return say(&Reply::default(), Some(&(&err).into())),
     };
     match ask(line, request, Duration::from_secs(args.silent_secs)) {
-        Ok(reply) => print(args, &reply, fault_of(&reply).as_ref()),
-        Err(fault) => print(args, &Reply::default(), Some(&fault)),
+        Ok(reply) => say(&reply, fault_of(&reply).as_ref()),
+        Err(fault) => say(&Reply::default(), Some(&fault)),
     }
 }
 
@@ -239,8 +241,9 @@ fn fault_of(reply: &Reply) -> Option<Fault> {
     }
 }
 
-fn print(args: &AskArgs, reply: &Reply, fault: Option<&Fault>) -> ExitCode {
-    let mut out = if args.json {
+/// Print what `caig COMMAND` has to say, and end with `0` when that is an answer.
+pub(crate) fn print(command: &str, json: bool, reply: &Reply, fault: Option<&Fault>) -> ExitCode {
+    let mut out = if json {
         in_json(reply, fault).to_string()
     } else {
         reply.text.clone()
@@ -249,7 +252,7 @@ fn print(args: &AskArgs, reply: &Reply, fault: Option<&Fault>) -> ExitCode {
         out.push('\n');
     }
     if let Some(fault) = fault {
-        let _ = writeln!(io::stderr(), "caig ask: {}", fault.words);
+        let _ = writeln!(io::stderr(), "caig {command}: {}", fault.words);
     }
     let mut stdout = io::stdout().lock();
     let printed = stdout
